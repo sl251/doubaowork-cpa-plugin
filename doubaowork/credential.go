@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,7 +33,11 @@ const (
 	deviceRegisterHost = "https://api-normal.doubao.com"
 	webHost            = "https://www.doubao.com"
 
-	webUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+	webUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
+	webSecChUA   = `"Microsoft Edge";v="159", "Chromium";v="159", "Not=A?Brand";v="24"`
+
+	msTokenRefreshTTL  = 15 * time.Minute
+	launchRetryBackoff = 30 * time.Second
 )
 
 func cliUserAgent() string {
@@ -53,6 +58,8 @@ type credential struct {
 	InstallID      string         `json:"install_id,omitempty"`
 	WebID          string         `json:"web_id,omitempty"`
 	TTWid          string         `json:"ttwid,omitempty"`
+	UserAgent      string         `json:"user_agent,omitempty"`
+	SecChUA        string         `json:"sec_ch_ua,omitempty"`
 	Cookies        []cookieRecord `json:"cookies"`
 	SessionExpires int64          `json:"session_expires,omitempty"`
 	UpdatedAt      credentialTime `json:"updated_at,omitempty"`
@@ -172,7 +179,164 @@ func (c credential) sessionExpiry() time.Time {
 	return time.Unix(exp, 0).UTC()
 }
 
+type webSessionState struct {
+	msToken          string
+	msTokenUpdatedAt time.Time
+	liveWebID        string
+	launchCheckedAt  time.Time
+}
+
+var (
+	webSessionMu sync.RWMutex
+	webSessions  = map[string]webSessionState{}
+)
+
+func resetWebSessions() {
+	webSessionMu.Lock()
+	webSessions = map[string]webSessionState{}
+	webSessionMu.Unlock()
+}
+
+func headerValueFold(headers http.Header, name string) string {
+	for k, vals := range headers {
+		if strings.EqualFold(k, name) {
+			for _, v := range vals {
+				if s := strings.TrimSpace(v); s != "" {
+					return s
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func absorbWebSessionHeaders(uid string, headers http.Header) {
+	uid = strings.TrimSpace(uid)
+	if uid == "" || headers == nil {
+		return
+	}
+	ms := headerValueFold(headers, "x-ms-token")
+	if ms == "" {
+		for _, rec := range parseSetCookieHeaders(headers, webHost+"/", nowFunc()) {
+			if rec.Name == "msToken" && strings.TrimSpace(rec.Value) != "" {
+				ms = strings.TrimSpace(rec.Value)
+				break
+			}
+		}
+	}
+	if ms == "" {
+		return
+	}
+	now := nowFunc()
+	webSessionMu.Lock()
+	st := webSessions[uid]
+	st.msToken = ms
+	st.msTokenUpdatedAt = now
+	webSessions[uid] = st
+	webSessionMu.Unlock()
+}
+
+func recordLiveWebID(uid, webID string) {
+	uid = strings.TrimSpace(uid)
+	webID = strings.TrimSpace(webID)
+	if uid == "" || webID == "" {
+		return
+	}
+	now := nowFunc()
+	webSessionMu.Lock()
+	st := webSessions[uid]
+	st.liveWebID = webID
+	st.launchCheckedAt = now
+	webSessions[uid] = st
+	webSessionMu.Unlock()
+}
+
+// ensureWebSession bootstraps a browser-verified web session via read-only
+// /alice/user/launch so the request carries the live config.web_id and a fresh
+// rolling x-ms-token in both URL query and Cookie header.
+func ensureWebSession(sender httpSender, c credential, now time.Time) {
+	uid := strings.TrimSpace(c.UID)
+	if sender == nil || uid == "" || c.sVWebID() == "" {
+		return
+	}
+	webSessionMu.RLock()
+	st := webSessions[uid]
+	webSessionMu.RUnlock()
+	hasFreshToken := st.msToken != "" && (st.msTokenUpdatedAt.IsZero() || now.Sub(st.msTokenUpdatedAt) < msTokenRefreshTTL)
+	if hasFreshToken && st.liveWebID != "" {
+		return
+	}
+	if !st.launchCheckedAt.IsZero() && now.Sub(st.launchCheckedAt) < launchRetryBackoff {
+		return
+	}
+	webSessionMu.Lock()
+	st = webSessions[uid]
+	st.launchCheckedAt = now
+	webSessions[uid] = st
+	webSessionMu.Unlock()
+
+	_, _, _ = fetchLaunchInfo(sender, c, now)
+}
+
+func newFlowTrace() string {
+	return strings.ReplaceAll(newUUID(), "-", "") + "-" + strings.ReplaceAll(newUUID(), "-", "") + "-01"
+}
+
+func (c credential) effectiveLiveWebID() string {
+	if uid := strings.TrimSpace(c.UID); uid != "" {
+		webSessionMu.RLock()
+		live := webSessions[uid].liveWebID
+		webSessionMu.RUnlock()
+		if live != "" {
+			return live
+		}
+	}
+	return c.effectiveWebID()
+}
+
+func (c credential) effectiveMSToken() string {
+	if uid := strings.TrimSpace(c.UID); uid != "" {
+		webSessionMu.RLock()
+		ms := webSessions[uid].msToken
+		webSessionMu.RUnlock()
+		if ms != "" {
+			return ms
+		}
+	}
+	return findCookie(c.Cookies, "msToken")
+}
+
+func (c credential) effectiveWebUserAgent() string {
+	if ua := strings.TrimSpace(c.UserAgent); ua != "" {
+		return ua
+	}
+	return webUserAgent
+}
+
+func (c credential) effectiveWebSecChUA() string {
+	if ch := strings.TrimSpace(c.SecChUA); ch != "" {
+		return ch
+	}
+	return webSecChUA
+}
+
+func (c credential) effectiveWebCookies(now time.Time) []cookieRecord {
+	ms := c.effectiveMSToken()
+	if ms == "" {
+		return c.Cookies
+	}
+	return mergeCookies(c.Cookies, []cookieRecord{{
+		Name:   "msToken",
+		Value:  ms,
+		Domain: ".doubao.com",
+		Path:   "/",
+		Secure: true,
+	}}, now)
+}
+
 func (c credential) webQueryParams() url.Values {
+	webID := c.effectiveLiveWebID()
+	region := firstNonEmpty(c.Country, "CN")
 	q := url.Values{
 		"aid":                    {webAID},
 		"real_aid":               {webAID},
@@ -184,20 +348,22 @@ func (c credential) webQueryParams() url.Values {
 		"use-olympus-account":    {"1"},
 		"pkg_type":               {"release_version"},
 		"web_platform":           {"browser"},
-		"device_id":              {c.DeviceID},
-		"web_id":                 {c.effectiveWebID()},
-		"tea_uuid":               {c.effectiveWebID()},
+		"device_id":              {webID},
+		"web_id":                 {webID},
+		"tea_uuid":               {webID},
 		"tz_name":                {"Asia/Shanghai"},
+		"region":                 {region},
+		"sys_region":             {region},
+		"web_tab_id":             {newUUID()},
 	}
 	if ttwid := c.effectiveTTWid(); ttwid != "" {
 		q.Set("ttwid", ttwid)
 	}
-	if country := strings.TrimSpace(c.Country); country != "" {
-		q.Set("region", country)
-		q.Set("sys_region", country)
-	}
 	if fp := c.sVWebID(); fp != "" {
 		q.Set("fp", fp)
+	}
+	if ms := c.effectiveMSToken(); ms != "" {
+		q.Set("msToken", ms)
 	}
 	return q
 }
@@ -228,14 +394,21 @@ func (c credential) cliQueryParams() url.Values {
 }
 
 func (c credential) webHeaders(rawURL string, extra map[string]string, now time.Time) http.Header {
-	h := http.Header{
-		"Accept":      {"application/json"},
-		"Agw-Js-Conv": {"str"},
-		"Origin":      {webHost},
-		"Referer":     {webHost + "/"},
-		"User-Agent":  {webUserAgent},
-	}
-	if cookie := cookieHeaderFor(c.Cookies, rawURL, now); cookie != "" {
+	h := http.Header{}
+	h.Set("Accept", "application/json")
+	h.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	h.Set("Agw-Js-Conv", "str")
+	h.Set("Origin", webHost)
+	h.Set("Referer", webHost+"/chat/")
+	h.Set("User-Agent", c.effectiveWebUserAgent())
+	h.Set("Sec-Ch-Ua", c.effectiveWebSecChUA())
+	h.Set("Sec-Ch-Ua-Mobile", "?0")
+	h.Set("Sec-Ch-Ua-Platform", `"Windows"`)
+	h.Set("Sec-Fetch-Dest", "empty")
+	h.Set("Sec-Fetch-Mode", "cors")
+	h.Set("Sec-Fetch-Site", "same-origin")
+	h.Set("X-Flow-Trace", newFlowTrace())
+	if cookie := cookieHeaderFor(c.effectiveWebCookies(now), rawURL, now); cookie != "" {
 		h.Set("Cookie", cookie)
 	}
 	for k, v := range extra {

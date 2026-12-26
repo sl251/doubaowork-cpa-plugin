@@ -898,6 +898,7 @@ func fetchLaunchInfo(sender httpSender, c credential, now time.Time) (launchInfo
 	if err != nil {
 		return launchInfo{}, c.Cookies, err
 	}
+	absorbWebSessionHeaders(c.UID, resp.Headers)
 	cookies := mergeCookies(c.Cookies, parseSetCookieHeaders(resp.Headers, endpoint, now), now)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return launchInfo{}, cookies, fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -918,11 +919,15 @@ func fetchLaunchInfo(sender httpSender, c credential, now time.Time) (launchInfo
 	if parsed.Code == 710012000 || parsed.Code == 710012001 {
 		return launchInfo{}, cookies, signInExpired()
 	}
-	return launchInfo{
+	info := launchInfo{
 		BotID:   strings.TrimSpace(parsed.Data.AssistantBotID),
 		Country: strings.TrimSpace(parsed.Data.Country),
 		WebID:   strings.TrimSpace(parsed.Data.Config.WebID),
-	}, cookies, nil
+	}
+	if info.WebID != "" {
+		recordLiveWebID(c.UID, info.WebID)
+	}
+	return info, cookies, nil
 }
 
 // authFor maps a credential to the auth record CPA persists.

@@ -167,10 +167,15 @@ func (p requestPlan) httpRequest() (pluginapi.HTTPRequest, error) {
 		return pluginapi.HTTPRequest{}, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
 	endpoint := webHost + chatCompletionPath + "?" + p.Credential.webQueryParams().Encode()
-	headers := p.Credential.webHeaders(endpoint, map[string]string{
-		"Content-Type": "application/json",
-		"Accept":       "text/event-stream",
-	}, now)
+	extra := map[string]string{
+		"Content-Type":  "application/json",
+		"Accept":        "text/event-stream",
+		"Last-Event-Id": "undefined",
+	}
+	if csrf := p.Credential.csrfToken(); csrf != "" {
+		extra["X-Tt-Passport-Csrf-Token"] = csrf
+	}
+	headers := p.Credential.webHeaders(endpoint, extra, now)
 	return pluginapi.HTTPRequest{
 		Method:  "POST",
 		URL:     endpoint,
@@ -209,6 +214,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 		return pluginapi.ExecutorResponse{}, err
 	}
 	defer release()
+	ensureWebSession(sender, plan.Credential, nowFunc())
 	httpReq, err := plan.httpRequest()
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
@@ -217,6 +223,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, pluginabi.NewError("transport_error", "Doubao Work upstream transport failed", http.StatusServiceUnavailable)
 	}
+	absorbWebSessionHeaders(plan.Credential.UID, resp.Headers)
 	contentType := strings.ToLower(resp.Headers.Get("Content-Type"))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (!strings.Contains(contentType, "text/event-stream") && !bytes.Contains(resp.Body, []byte("data:"))) {
 		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
@@ -443,11 +450,13 @@ func executeStreamWithOutput(req pluginapi.ExecutorRequest, callbackID, streamID
 	if err != nil {
 		return nil, err
 	}
+	ensureWebSession(sender, plan.Credential, nowFunc())
 	response, err := openHTTPStream(plan, callbackID)
 	if err != nil {
 		release()
 		return nil, pluginabi.NewError("transport_error", "Doubao Work upstream stream failed", http.StatusServiceUnavailable)
 	}
+	absorbWebSessionHeaders(plan.Credential.UID, response.Headers)
 	if response.StreamID == "" {
 		release()
 		return nil, pluginabi.NewError("transport_error", "Doubao Work upstream stream unavailable", http.StatusServiceUnavailable)

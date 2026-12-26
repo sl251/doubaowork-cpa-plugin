@@ -6,7 +6,7 @@
 
 **与 `omc-doubaowork-oauth` 互斥。** 两者提供同一渠道，不能在一个进程里同时加载。不要把发行包直接解压到生产扫描目录。测试通过只说明列明的场景，不代表已经切换生产。
 
-## 原生工具通道（0.3.0-rc.7，`native_tools`）
+## 原生工具通道（0.3.0-rc.8，`native_tools`）
 
 在配置中显式开启 `native_tools: true` 后，插件通过纯 HTTPS 原生协议（`runtime_type=2`、`agents_md` 与 `localConnectors[].mcpToolsList`）对接 DSH 等 Agent 客户端，无需运行独立 MCP 进程或桌面客户端：
 

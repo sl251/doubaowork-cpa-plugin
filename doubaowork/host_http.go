@@ -41,6 +41,7 @@ func postWebJSON(sender httpSender, c credential, path string, body any, now tim
 	if err != nil {
 		return nil, errors.New("transport failed")
 	}
+	absorbWebSessionHeaders(c.UID, resp.Headers)
 	if resp.StatusCode != http.StatusOK {
 		return nil, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 	}

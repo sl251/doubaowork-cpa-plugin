@@ -74,21 +74,7 @@ func (send backgroundSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPRespon
 }
 
 func workToolQueryParams(c credential, extra map[string]string) url.Values {
-	region := firstNonEmpty(c.Country, "CN")
-	q := url.Values{
-		"aid":               {workDesktopAID},
-		"real_aid":          {workDesktopAID},
-		"device_platform":   {"web"},
-		"samantha_web":      {"1"},
-		"version_code":      {"20800"},
-		"language":          {"zh"},
-		"region":            {region},
-		"sys_region":        {region},
-		"pc_version":        {workDesktopVersion},
-		"doubao_pc_version": {workDesktopVersion},
-		"device_id":         {c.DeviceID},
-		"web_id":            {c.effectiveWebID()},
-	}
+	q := c.webQueryParams()
 	for k, v := range extra {
 		q.Set(k, v)
 	}
@@ -96,21 +82,17 @@ func workToolQueryParams(c credential, extra map[string]string) url.Values {
 }
 
 func workToolHeaders(c credential, rawURL, accept string, now time.Time) http.Header {
-	h := http.Header{
-		"Content-Type": {"application/json"},
-		"Accept":       {accept},
-		"Agw-Js-Conv":  {"str"},
-		"Origin":       {webHost},
-		"Referer":      {webHost + "/"},
-		"User-Agent":   {webUserAgent},
+	extra := map[string]string{
+		"Content-Type": "application/json",
+		"Accept":       accept,
 	}
-	if cookie := cookieHeaderFor(c.Cookies, rawURL, now); cookie != "" {
-		h.Set("Cookie", cookie)
+	if strings.Contains(strings.ToLower(accept), "event-stream") || accept == "*/*" {
+		extra["Last-Event-Id"] = "undefined"
 	}
 	if csrf := c.csrfToken(); csrf != "" {
-		h.Set("X-Tt-Passport-Csrf-Token", csrf)
+		extra["X-Tt-Passport-Csrf-Token"] = csrf
 	}
-	return h
+	return c.webHeaders(rawURL, extra, now)
 }
 
 func postWorkToolJSON(sender httpSender, c credential, path string, body any, now time.Time) ([]byte, error) {
@@ -128,6 +110,7 @@ func postWorkToolJSON(sender httpSender, c credential, path string, body any, no
 	if err != nil {
 		return nil, pluginabi.NewError("transport_error", "Doubao Work upstream transport failed", http.StatusServiceUnavailable)
 	}
+	absorbWebSessionHeaders(c.UID, resp.Headers)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 		observeError(c.UID, f.Status)
@@ -1070,6 +1053,9 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 		sideErrCh = make(chan error, 1)
 		go func() {
 			resp, err := s.open(sideReq)
+			if err == nil {
+				absorbWebSessionHeaders(s.uid, resp.Headers)
+			}
 			if err != nil || resp.StreamID == "" {
 				e := pluginabi.NewError("transport_error", "Doubao Work tool stream failed", http.StatusServiceUnavailable)
 				select {
@@ -1130,6 +1116,9 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 		Body:    build.body,
 	}
 	resp, err := s.open(compReq)
+	if err == nil {
+		absorbWebSessionHeaders(s.uid, resp.Headers)
+	}
 	if err != nil || resp.StreamID == "" {
 		s.close()
 		return pluginabi.NewError("transport_error", "Doubao Work completion stream failed", http.StatusServiceUnavailable)
@@ -1277,6 +1266,9 @@ func (s *liveToolSession) handleCompFrame(currentID string, raw []byte) (switche
 			Headers: workToolHeaders(s.cred, asyncURL, "text/event-stream", nowFunc()),
 			Body:    asyncBody,
 		})
+		if err == nil {
+			absorbWebSessionHeaders(s.uid, resp.Headers)
+		}
 		if err != nil || resp.StreamID == "" || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			if resp.StreamID != "" {
 				s.input.close(resp.StreamID)
@@ -1913,6 +1905,7 @@ func (p *nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, [
 			return nil, nil, sysDigest, err
 		}
 	}
+	ensureWebSession(sender, p.Credential, nowFunc())
 	p.connector, p.images = connectorID, images
 	s, err := p.startTurn(false)
 	if err != nil {
