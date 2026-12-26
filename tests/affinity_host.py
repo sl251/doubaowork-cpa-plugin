@@ -130,7 +130,7 @@ class Work(native["NativeWorkStub"]):
 
 
 def ask(lab, sid, messages, *, tools=False, stream=False):
-    body = dict(model=host["MODEL"], messages=messages, stream=stream)
+    body = dict(model=host["MODEL"], messages=messages, stream=stream, store=False)
     if tools:
         body["tools"] = TOOLS
     if sid.startswith("cache-"):
@@ -215,6 +215,7 @@ def run(exe, library, root):
         extra = profile["plugins"]["configs"]["doubaowork"]
         extra.pop("state_dir")
         extra["bridge_connector_id"] = BRIDGE
+        extra.update(cleanup_delay_sec=60, cleanup_interval_sec=60)
         with lab.start("sticky", host["NEW"], library, extra=extra):
             imported = lab.api(host["BASE"] + "import", {"records": [account("beta"), account("gamma")]})
             assert imported["added"] == 2, imported
@@ -279,9 +280,13 @@ def run(exe, library, root):
         with lab.restart():
             check_queue(lab, work)
             ask(lab, ids[0], histories[ids[0]] + [user("restart")])
-            _, _, meta, md, *_ = work.requests[-1]
-            assert not meta["conversation_id"] and "answer-session-A" in md
-            print("PASS cold restart with history", flush=True)
+            uid, conv, meta, md, *_ = work.requests[-1]
+            if uid == owners[ids[0]][0]:
+                assert conv == owners[ids[0]][1] and meta["last_message_index"] == 6
+                assert "Prior Conversation History" not in md
+            else:
+                assert not meta["conversation_id"] and "answer-session-A" in md
+            print("PASS restart with account-bound history", flush=True)
             check_large_history(lab, work)
             # Replacing an identical completed prefix queues the old creation
             # for the same minute worker used by idle expiry.
@@ -289,7 +294,8 @@ def run(exe, library, root):
                 ask(lab, "replaced", [user("replace me")])
             victim, kept = work.requests[-2:]
             assert victim[0] == kept[0] and victim[1] != kept[1]
-            until = time.monotonic() + 70
+            assert not work.deleted_convs
+            until = time.monotonic() + 130
             while not work.deleted_convs and time.monotonic() < until:
                 time.sleep(.1)
             assert work.deleted_convs == [victim[1]], work.deleted_convs
@@ -319,10 +325,15 @@ def run(exe, library, root):
                 print("PASS affinity off, cross-account tool recovery", old, "->", new, flush=True)
             finally:
                 work.orphan.set()
+            ledger = root / "sticky/state/pending_cleanup.json"
             until = time.monotonic() + 5
-            while len(work.deleted_convs) < 2 and time.monotonic() < until:
+            while time.monotonic() < until:
+                pending = json.loads(ledger.read_text())
+                if pending:
+                    break
                 time.sleep(.05)
-            assert work.deleted_convs == [victim[1], work.requests[-2][1]], work.deleted_convs
+            assert [j["conversation_id"] for j in pending] == [work.requests[-2][1]], pending
+            assert work.deleted_convs == [victim[1]], work.deleted_convs
         assert not work.errors and not stub.unknown and not stub.checkins and not stub.ark_posts
         print("PASS loopback only, no real credentials")
 

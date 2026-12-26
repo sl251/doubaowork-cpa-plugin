@@ -77,7 +77,10 @@ func TestNativeScopeCursorAndCleanup(t *testing.T) {
 	ctl := testControl(t, map[string][]byte{"test.json": raw})
 	ctl.sender = env.sender()
 	drainNativeCleanup(ctl, nil)
-	drainNativeCleanup(ctl, nil)
+	if len(env.deletes) != 0 {
+		t.Fatal("cleanup ignored last activity")
+	}
+	drainNativeCleanupAt(ctl, nil, nowFunc().Add(nativeHistoryTTL))
 	if len(env.deletes) != 3 {
 		t.Fatalf("cleanup count: %d", len(env.deletes))
 	}
@@ -90,14 +93,15 @@ func TestNativeScopeCursorAndCleanup(t *testing.T) {
 	send("a", "", first, "", "")
 	send("a", "", next, "", "")
 	send("a", "X", first, `"store":false,`, "")
-	if len(env.deletes) != 6 {
-		t.Fatalf("anonymous or store:false retained: %d", len(env.deletes))
+	send("a", "X", next, `"store":false,`, "111")
+	if len(env.deletes) != 3 || len(nativeSessions.pending) != 2 {
+		t.Fatalf("anonymous cleanup must be deferred, store:false cursor protected: %d", len(env.deletes))
 	}
 	reapNativeSessions(nowFunc().Add(nativeHistoryTTL + time.Second))
 	missing := testControl(t, map[string][]byte{})
 	missing.sender = env.sender()
-	drainNativeCleanup(missing, nil)
-	if len(env.deletes) != 6 || len(nativeSessions.pending) != 0 {
+	drainNativeCleanupAt(missing, nil, nowFunc().Add(nativeHistoryTTL))
+	if len(env.deletes) != 3 || len(nativeSessions.pending) != 4 {
 		t.Fatal("deleted account cleanup")
 	}
 	env.assertAllStreamsClosed()

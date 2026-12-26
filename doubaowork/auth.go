@@ -764,7 +764,7 @@ type accountInfo struct {
 	Name string
 }
 
-func fetchAccountInfo(sender httpSender, deviceID, installID string, cookies []cookieRecord, now time.Time) (accountInfo, []cookieRecord, error) {
+func accountInfoRequest(deviceID, installID string, cookies []cookieRecord, now time.Time) pluginapi.HTTPRequest {
 	q := url.Values{
 		"aid":                {cliAID},
 		"device_platform":    {"desktop"},
@@ -782,7 +782,13 @@ func fetchAccountInfo(sender httpSender, deviceID, installID string, cookies []c
 	if cookie := cookieHeaderFor(cookies, endpoint, now); cookie != "" {
 		headers.Set("Cookie", cookie)
 	}
-	resp, err := sender.Do(pluginapi.HTTPRequest{Method: "GET", URL: endpoint, Headers: headers})
+	return pluginapi.HTTPRequest{Method: "GET", URL: endpoint, Headers: headers}
+}
+
+func fetchAccountInfo(sender httpSender, deviceID, installID string, cookies []cookieRecord, now time.Time) (accountInfo, []cookieRecord, error) {
+	req := accountInfoRequest(deviceID, installID, cookies, now)
+	endpoint := req.URL
+	resp, err := sender.Do(req)
 	if err != nil {
 		return accountInfo{}, cookies, errors.New("Doubao account check transport failed")
 	}

@@ -98,6 +98,7 @@ func cliproxyPluginFree(ptr unsafe.Pointer, size C.size_t) {
 func cliproxyPluginShutdown() {
 	stopWorker()
 	closeAllNativeSessions()
+	flushNativeState()
 	forgetConversations("")
 	closeAllFlows()
 }

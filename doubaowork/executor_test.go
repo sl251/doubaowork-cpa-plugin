@@ -150,14 +150,10 @@ func TestExecuteBufferedWork(t *testing.T) {
 }
 
 func TestExecuteStreamingWithoutCleanup(t *testing.T) {
+	origInput, origOpen := hostInput, openHTTPStream
 	t.Cleanup(func() {
 		clearModelCache()
-		readStreamChunk = readHostStream
-		closeHostStreamHook = closeHostStream
-		emitStreamFrame = emitStreamChunk
-		closeStreamHook = closeStream
-		closeStreamErrHook = closeStreamWithError
-		openHTTPStream = openUpstreamStream
+		hostInput, openHTTPStream = origInput, origOpen
 	})
 	clearModelCache()
 
@@ -180,7 +176,7 @@ func TestExecuteStreamingWithoutCleanup(t *testing.T) {
 			StreamID:   "up-1",
 		}, nil
 	}
-	readStreamChunk = func(id string) (hostReadResponse, error) {
+	hostInput.read = func(id string) (hostReadResponse, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if idx >= len(chunks) {
@@ -190,15 +186,16 @@ func TestExecuteStreamingWithoutCleanup(t *testing.T) {
 		idx++
 		return ch, nil
 	}
-	closeHostStreamHook = func(string) { released <- struct{}{} }
-	emitStreamFrame = func(id string, payload []byte) error {
+	hostInput.close = func(string) { released <- struct{}{} }
+	var output streamOutput
+	output.emit = func(id string, payload []byte) error {
 		mu.Lock()
 		emitted = append(emitted, string(payload))
 		mu.Unlock()
 		return nil
 	}
-	closeStreamHook = func(id, msg string) { closedDone <- msg }
-	closeStreamErrHook = func(id, msg string, err error) { closedDone <- msg }
+	output.close = func(id, msg string) { closedDone <- msg }
+	output.closeErr = func(id, msg string, err error) { closedDone <- msg }
 
 	sender := fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		t.Error("unexpected second HTTP call")
@@ -206,7 +203,7 @@ func TestExecuteStreamingWithoutCleanup(t *testing.T) {
 	})
 
 	req.Payload = []byte(`{"stream":true,` + firstTurn[1:])
-	if _, err := executeStream(req, "cb-1", "down-1", sender); err != nil {
+	if _, err := executeStreamWithOutput(req, "cb-1", "down-1", sender, output); err != nil {
 		t.Fatalf("executeStream error: %v", err)
 	}
 
@@ -233,9 +230,6 @@ func TestExecuteStreamingWithoutCleanup(t *testing.T) {
 }
 
 func TestStreamFailureStopsDelivery(t *testing.T) {
-	t.Cleanup(func() {
-		readStreamChunk, emitStreamFrame, closeStreamHook, closeStreamErrHook = readHostStream, emitStreamChunk, closeStream, closeStreamWithError
-	})
 	const sse = "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"12345\"}}\n\nevent: CHUNK_DELTA\ndata: {\"text\":\"ok\"}\n\n"
 	const done = "event: SSE_REPLY_END\ndata: {\"end_type\":3}\n\n"
 	for _, failure := range []string{"truncated", "emit", "read"} {
@@ -243,7 +237,7 @@ func TestStreamFailureStopsDelivery(t *testing.T) {
 			p := &streamPump{
 				plan: requestPlan{Credential: testCredential()}, parser: newDoubaoEvents(), writer: newStreamAnswer("model", parsedChatRequest{}),
 			}
-			readStreamChunk = func(string) (hostReadResponse, error) {
+			p.input.read = func(string) (hostReadResponse, error) {
 				if failure == "truncated" {
 					return hostReadResponse{Payload: []byte(sse), Done: true}, nil
 				}
@@ -253,15 +247,15 @@ func TestStreamFailureStopsDelivery(t *testing.T) {
 				}
 				return r, nil
 			}
-			emitStreamFrame = func(_ string, frame []byte) error {
+			p.output.emit = func(_ string, frame []byte) error {
 				if failure == "emit" && strings.Contains(string(frame), "[DONE]") {
 					return errors.New("closed")
 				}
 				return nil
 			}
 			closed := 0
-			closeStreamHook = func(string, string) { closed++ }
-			closeStreamErrHook = func(string, string, error) { closed++ }
+			p.output.close = func(string, string) { closed++ }
+			p.output.closeErr = func(string, string, error) { closed++ }
 			p.run()
 			if closed != 1 {
 				t.Fatalf("stream closes=%d", closed)
@@ -290,7 +284,7 @@ func TestUpstreamErrorClassificationAndCaptchaCooldown(t *testing.T) {
 		t.Fatalf("auth error = %#v", fAuth)
 	}
 
-	// Only manual re-authorization can unlock a challenged session.
+	// Foreground requests cannot probe a challenged session, even after cooldown.
 	fCap := classifyUpstream(403, nil, []byte(`{"code":710022004,"message":"verify","decision":"{\"subtype\":\"semantic_reasoning\"}"}`))
 	if fCap.Status != 403 || !fCap.CaptchaChallenge || !fCap.CredentialScoped || fCap.RetryAfter != 300 {
 		t.Fatalf("captcha error = %#v", fCap)

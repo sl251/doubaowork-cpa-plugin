@@ -499,9 +499,6 @@ func runDue(ctl control, now time.Time, stop <-chan struct{}) {
 	}
 }
 func startWorker() {
-	if getConfig().ReadOnly {
-		return
-	}
 	timerState.Lock()
 	defer timerState.Unlock()
 	if timerState.stop != nil {
@@ -510,20 +507,38 @@ func startWorker() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	timerState.stop, timerState.done = stop, done
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case now := <-ticker.C:
-				expireConversations(now)
-				reapNativeSessions(now)
-				drainNativeCleanup(control{hostRPC, cleanupSender{hostRPC, stop}}, stop)
-				runDue(hostControl(""), now, stop)
+	ctl := control{hostRPC, cleanupSender{hostRPC, stop}}
+	var wg sync.WaitGroup
+	every := func(interval time.Duration, task func()) {
+		wg.Go(func() {
+			timer := time.NewTimer(interval)
+			defer timer.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-timer.C:
+					task()
+					timer.Reset(interval)
+				}
+			}
+		})
+	}
+	cfg := getConfig()
+	every(5*time.Second, func() { probeVerifications(ctl, stop) })
+	if !cfg.ReadOnly {
+		every(time.Minute, func() {
+			now := nowFunc()
+			expireConversations(now)
+			reapNativeSessions(now)
+			runDue(hostControl(""), now, stop)
+		})
+		if cfg.NativeTools {
+			every(5*time.Second, flushNativeState)
+			if cfg.autoDeleteNative() {
+				every(time.Duration(cfg.CleanupIntervalSec)*time.Second, func() { drainNativeCleanup(ctl, stop) })
 			}
 		}
-	}()
+	}
+	go func() { wg.Wait(); close(done) }()
 }

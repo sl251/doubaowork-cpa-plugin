@@ -297,19 +297,24 @@ func closeStream(id, message string) {
 
 func closeStreamWithError(id, message string, err error) {
 	var detail *pluginabi.Error
-	_ = errors.As(err, &detail)
+	_ = errors.As(executorCooldown(err), &detail)
 	if detail == nil {
-		closeStreamHook(id, message)
+		closeStream(id, message)
 		return
 	}
 	_ = hostRPC("host.stream.close", map[string]any{"stream_id": id, "error": message, "error_detail": detail}, nil)
 }
 
-func readWholeStream(id string) ([]byte, error) {
-	defer closeHostStreamHook(id)
+type streamInput struct {
+	read  func(string) (hostReadResponse, error)
+	close func(string)
+}
+
+func (in streamInput) readWholeStream(id string) ([]byte, error) {
+	defer in.close(id)
 	var out []byte
 	for {
-		r, err := readStreamChunk(id)
+		r, err := in.read(id)
 		if err != nil {
 			return nil, err
 		}
@@ -325,12 +330,8 @@ func readWholeStream(id string) ([]byte, error) {
 
 // Streaming seams overridden in unit tests.
 var (
-	readStreamChunk     = readHostStream
-	closeHostStreamHook = closeHostStream
-	emitStreamFrame     = emitStreamChunk
-	closeStreamHook     = closeStream
-	closeStreamErrHook  = closeStreamWithError
-	openHTTPStream      = openUpstreamStream
+	hostInput      = streamInput{read: readHostStream, close: closeHostStream}
+	openHTTPStream = openUpstreamStream
 )
 
 func openUpstreamStream(plan requestPlan, callbackID string) (hostStreamResponse, error) {
@@ -343,7 +344,17 @@ func openUpstreamStream(plan requestPlan, callbackID string) (hostStreamResponse
 	return response, err
 }
 
+// Each downstream request owns its callbacks, including continuations
+// sharing a persistent native session. Only its writer calls them.
+type streamOutput struct {
+	emit     func(string, []byte) error
+	close    func(string, string)
+	closeErr func(string, string, error)
+}
+
 type streamPump struct {
+	input  streamInput
+	output streamOutput
 	source string
 	target string
 	plan   requestPlan
@@ -355,12 +366,12 @@ func (p *streamPump) deliver(events []doubaoEvent) bool {
 	for _, ev := range events {
 		if ev.Err != nil {
 			observeError(p.plan.Credential.UID, ev.Err.Status)
-			closeStreamErrHook(p.target, ev.Err.Message, decisionError(ev.Err))
+			p.output.closeErr(p.target, ev.Err.Message, decisionError(ev.Err))
 			return false
 		}
 		for _, frame := range p.writer.frames(ev) {
-			if emitStreamFrame(p.target, frame) != nil {
-				closeStreamHook(p.target, "client stream closed")
+			if p.output.emit(p.target, frame) != nil {
+				p.output.close(p.target, "client stream closed")
 				return false
 			}
 		}
@@ -374,32 +385,32 @@ func (p *streamPump) finish() {
 	}
 	if !p.parser.finished || !p.parser.produced {
 		e := truncated()
-		closeStreamErrHook(p.target, e.Error(), e)
+		p.output.closeErr(p.target, e.Error(), e)
 		return
 	}
 	frames, failure := p.writer.finishFrames()
 	if failure != nil {
-		closeStreamErrHook(p.target, failure.Message, decisionError(failure))
+		p.output.closeErr(p.target, failure.Message, decisionError(failure))
 		return
 	}
 	for _, frame := range frames {
-		if emitStreamFrame(p.target, frame) != nil {
-			closeStreamHook(p.target, "client stream closed")
+		if p.output.emit(p.target, frame) != nil {
+			p.output.close(p.target, "client stream closed")
 			return
 		}
 	}
 	if err := p.plan.commit(p.parser, p.writer.totalOut.String()); err != nil {
-		closeStreamErrHook(p.target, err.Error(), err)
+		p.output.closeErr(p.target, err.Error(), err)
 		return
 	}
-	closeStreamHook(p.target, "")
+	p.output.close(p.target, "")
 }
 
 func (p *streamPump) run() {
 	for {
-		r, err := readStreamChunk(p.source)
+		r, err := p.input.read(p.source)
 		if err != nil {
-			closeStreamErrHook(p.target, "Doubao Work stream failed", truncated())
+			p.output.closeErr(p.target, "Doubao Work stream failed", truncated())
 			return
 		}
 		if !p.deliver(p.parser.feed(r.Payload)) {
@@ -416,11 +427,17 @@ func (p *streamPump) run() {
 // errors (401/403/429) surface with their real HTTP status before committing
 // a 200 stream, then pumps frames asynchronously.
 func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, sender httpSender) (map[string]any, error) {
+	return executeStreamWithOutput(req, callbackID, streamID, sender, streamOutput{
+		emit: emitStreamChunk, close: closeStream, closeErr: closeStreamWithError,
+	})
+}
+
+func executeStreamWithOutput(req pluginapi.ExecutorRequest, callbackID, streamID string, sender httpSender, output streamOutput) (map[string]any, error) {
 	if streamID == "" {
 		return nil, pluginabi.NewError("invalid_request", "stream ID required", http.StatusBadRequest)
 	}
 	if getConfig().NativeTools {
-		return executeNativeStream(req, callbackID, streamID, sender)
+		return executeNativeStream(req, streamID, sender, output)
 	}
 	plan, release, err := beginRequest(req, sender)
 	if err != nil {
@@ -435,9 +452,10 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 		release()
 		return nil, pluginabi.NewError("transport_error", "Doubao Work upstream stream unavailable", http.StatusServiceUnavailable)
 	}
+	input := hostInput
 	contentType := strings.ToLower(response.Headers.Get("Content-Type"))
 	if response.StatusCode < 200 || response.StatusCode >= 300 || strings.Contains(contentType, "application/json") {
-		raw, readErr := readWholeStream(response.StreamID)
+		raw, readErr := input.readWholeStream(response.StreamID)
 		defer release()
 		if readErr != nil {
 			return nil, pluginabi.NewError("transport_error", "Doubao Work upstream stream failed", http.StatusServiceUnavailable)
@@ -455,9 +473,9 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	sourceDone := false
 	hasContentOrErr := false
 	for attempt := 0; attempt < 16 && !hasContentOrErr; attempt++ {
-		r, readErr := readStreamChunk(response.StreamID)
+		r, readErr := input.read(response.StreamID)
 		if readErr != nil {
-			closeHostStreamHook(response.StreamID)
+			input.close(response.StreamID)
 			release()
 			return nil, pluginabi.NewError("transport_error", "Doubao Work upstream stream failed", http.StatusServiceUnavailable)
 		}
@@ -476,7 +494,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	}
 	for _, ev := range pending {
 		if ev.Err != nil {
-			closeHostStreamHook(response.StreamID)
+			input.close(response.StreamID)
 			observeError(plan.Credential.UID, ev.Err.Status)
 			release()
 			return nil, decisionError(ev.Err)
@@ -484,6 +502,8 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	}
 
 	pump := &streamPump{
+		input:  input,
+		output: output,
 		source: response.StreamID,
 		target: streamID,
 		plan:   plan,
@@ -492,7 +512,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	}
 	go func() {
 		defer release()
-		defer closeHostStreamHook(pump.source)
+		defer pump.input.close(pump.source)
 		if !pump.deliver(pending) {
 			return
 		}

@@ -42,6 +42,10 @@ const (
 	nativeRetiredCallTTL      = 15 * time.Minute
 	sideChannelHeaderWait     = 3 * time.Second
 	maxNativeToolResultBytes  = 256 * 1024
+
+	// The host has blocking reads and no cross-stream sequence number.
+	// Only treat a read as idle if it stays outstanding across this interval.
+	toolReadIdle = 10 * time.Millisecond
 )
 
 var errNativeSessionNotFound = errors.New("native tool session not found")
@@ -63,10 +67,10 @@ var (
 	}
 )
 
-type backgroundSender struct{}
+type backgroundSender func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
 
-func (backgroundSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
-	return doBackgroundHTTP(req)
+func (send backgroundSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	return send(req)
 }
 
 func workToolQueryParams(c credential, extra map[string]string) url.Values {
@@ -315,16 +319,19 @@ func isTruthyEnabled(v any) bool {
 
 var nativeSessions = struct {
 	sync.Mutex
-	all          map[*liveToolSession]struct{}
-	byCallID     map[string]*liveToolSession
-	retiredCalls map[string]time.Time
-	history      map[[32]byte]nativeCursorEntry
-	pending      []nativeCleanup
-	cleanupWG    sync.WaitGroup
+	all                       map[*liveToolSession]struct{}
+	byCallID                  map[string]*liveToolSession
+	retiredCalls              map[string]time.Time
+	history                   map[[32]byte]nativeCursorEntry
+	pending                   map[remoteConversation]nativeCleanup
+	dir                       string
+	cursorDirty, pendingDirty bool
+	cleanupWG                 sync.WaitGroup
 }{
 	all:          map[*liveToolSession]struct{}{},
 	byCallID:     map[string]*liveToolSession{},
 	retiredCalls: map[string]time.Time{},
+	pending:      map[remoteConversation]nativeCleanup{},
 	history:      map[[32]byte]nativeCursorEntry{},
 }
 
@@ -334,9 +341,12 @@ func resetNativeSessions() {
 	clear(bridgeCache.byUID)
 	bridgeCache.Unlock()
 	nativeSessions.Lock()
+	flushNativeLocked()
 	clear(nativeSessions.retiredCalls)
 	clear(nativeSessions.history)
-	nativeSessions.pending = nil
+	clear(nativeSessions.pending)
+	nativeSessions.dir = ""
+	nativeSessions.cursorDirty, nativeSessions.pendingDirty = false, false
 	nativeSessions.Unlock()
 }
 
@@ -367,6 +377,7 @@ func reapNativeSessions(now time.Time) {
 		}
 	}
 	expireHistoryLocked(now)
+	flushPendingLocked()
 	nativeSessions.Unlock()
 	for _, s := range expired {
 		s.close()
@@ -497,9 +508,9 @@ type nativeBuildResult struct {
 	declared    map[string]chatToolDef
 	priorCursor workCursor
 	cleanup     nativeCleanup
+	owned       bool
 	reuse       bool
 	sysDigest   [32]byte
-	nonSystem   []normalizedMessage
 }
 
 func shouldAutoDeleteNative(chat parsedChatRequest) bool {
@@ -507,7 +518,7 @@ func shouldAutoDeleteNative(chat parsedChatRequest) bool {
 	return cfg.autoDeleteNative() && !cfg.ReadOnly && !chat.StoreTrue
 }
 
-func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel, effortLevel int, connectorID string, images []vision.UploadedImage, now time.Time) (nativeBuildResult, error) {
+func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel, effortLevel int, connectorID string, images []vision.UploadedImage, now time.Time, replay bool) (nativeBuildResult, error) {
 	systemMsgs, nonSystem := splitNativeMessages(chat.Messages)
 	if len(nonSystem) == 0 {
 		return nativeBuildResult{}, errors.New("at least one user or tool message is required")
@@ -520,7 +531,7 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 
 	reuse := !autoDelete
 	if getConfig().NativeCursorReuse {
-		reuse = chat.ExplicitSession && (!autoDelete || !chat.NoStore)
+		reuse = chat.ExplicitSession
 	}
 	var prior nativeCursorEntry
 	var promptText string
@@ -530,11 +541,15 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 	if nonSystem[lastIdx].Role == "user" {
 		promptText = nonSystem[lastIdx].Content
 		if lastIdx > 0 {
-			if reuse {
+			if reuse && !replay {
 				prefixKey := nativeHistoryKey(c.UID, m.Key, sysDigest, nonSystem[:lastIdx])
 				prior = takeNativeCursor(prefixKey, now)
-				if chat.StoreTrue {
-					prior.cleanup = nativeCleanup{}
+				if prior.cursor.id != "" && (prior.meta.UID != c.UID || prior.meta.Model != m.Key || prior.sysDigest != sysDigest) {
+					prior = nativeCursorEntry{}
+				}
+				if chat.StoreTrue && prior.owned {
+					prior.owned = false
+					flushNativeState()
 				}
 			}
 			if prior.cursor.id == "" {
@@ -758,13 +773,13 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 		sandboxID:   sandboxID,
 		connectorID: connectorID,
 		useTools:    useTools,
-		autoDelete:  autoDelete,
+		autoDelete:  autoDelete && creating,
 		declared:    declared,
 		priorCursor: priorCursor,
-		cleanup:     prior.cleanup,
+		cleanup:     prior.meta,
+		owned:       prior.owned,
 		reuse:       reuse,
 		sysDigest:   sysDigest,
-		nonSystem:   nonSystem,
 	}, nil
 }
 
@@ -785,6 +800,8 @@ type liveToolSession struct {
 	reuse         bool
 	prior         workCursor
 	cleanup       nativeCleanup
+	owned         bool
+	createdAt     time.Time
 	scope         [32]byte
 	localConvID   string
 	cred          credential
@@ -796,10 +813,16 @@ type liveToolSession struct {
 	lastActivity  time.Time
 	pauseTimer    *time.Timer
 
+	// Both upstream pumps can outlive the downstream request that started them.
+	input        streamInput
+	open         func(pluginapi.HTTPRequest) (hostStreamResponse, error)
+	background   backgroundSender
 	sideStreamID string
 	compStreamID string
 	parser       *doubaoEvents
 	compEvents   chan doubaoEvent
+	compReading  bool
+	readStarted  chan struct{}
 	toolCalls    chan nativePendingCall
 	closed       chan struct{}
 	closeOnce    sync.Once
@@ -826,6 +849,8 @@ func newLiveToolSession(c credential, modelKey string, build nativeBuildResult, 
 		reuse:         build.reuse,
 		prior:         build.priorCursor,
 		cleanup:       build.cleanup,
+		owned:         build.owned,
+		createdAt:     nowFunc(),
 		scope:         chat.NativeScope,
 		createdNew:    build.localConvID != "" && build.priorCursor.id == "",
 		localConvID:   build.localConvID,
@@ -836,8 +861,12 @@ func newLiveToolSession(c credential, modelKey string, build nativeBuildResult, 
 		sysDigest:     build.sysDigest,
 		timeout:       timeout,
 		lastActivity:  nowFunc(),
+		input:         hostInput,
+		open:          openPersistentStream,
+		background:    doBackgroundHTTP,
 		parser:        p,
 		compEvents:    make(chan doubaoEvent, 256),
+		readStarted:   make(chan struct{}, 1),
 		toolCalls:     make(chan nativePendingCall, 4),
 		closed:        make(chan struct{}),
 		seenNativeIDs: map[string]bool{},
@@ -893,14 +922,14 @@ func (s *liveToolSession) close() {
 		compID := s.compStreamID
 		activeCall := s.activeCallID
 		autoDelete := s.autoDelete
-		cleanup := s.cleanup
+		createdAt := s.createdAt
 		createdNew := s.createdNew
 		localConvID := s.localConvID
 		convID := s.parser.cursor.id
 		ackLocalID := s.parser.ackLocalID
 		keepConv := s.parser.keepConversation
 		acknowledged := s.parser.acknowledged
-		cred := s.cred
+
 		if s.pauseTimer != nil {
 			s.pauseTimer.Stop()
 			s.pauseTimer = nil
@@ -913,8 +942,13 @@ func (s *liveToolSession) close() {
 
 		nativeSessions.Lock()
 		delete(nativeSessions.all, s)
-		if autoDelete && !keepConv && (convID == "" || convID == cleanup.id) {
-			queueCleanupLocked(cleanup)
+		if autoDelete && createdNew && acknowledged {
+			if !keepConv && positiveID(convID) > 0 && localConvID != "" && ackLocalID == localConvID {
+				queueCleanupLocked(nativeCleanup{s.uid, convID, localConvID, s.modelKey, createdAt, nowFunc()})
+				flushPendingLocked()
+			} else {
+				observeCleanup(s.uid, "skipped")
+			}
 		}
 		if activeCall != "" && nativeSessions.byCallID[activeCall] == s {
 			delete(nativeSessions.byCallID, activeCall)
@@ -922,31 +956,19 @@ func (s *liveToolSession) close() {
 		nativeSessions.Unlock()
 
 		if sideID != "" {
-			closeHostStreamHook(sideID)
+			s.input.close(sideID)
 		}
 		if compID != "" {
-			closeHostStreamHook(compID)
-		}
-		if autoDelete && createdNew {
-			cleanupNativeConversation(backgroundSender{}, cred, convID, localConvID, ackLocalID, keepConv, acknowledged)
+			s.input.close(compID)
 		}
 	})
 }
 
-// cleanupNativeConversation deletes a single newly created Doubao Work
-// conversation via IM command 4171 after its turn finishes or terminates.
-// Never retries, never deletes reused or conflicting IDs, and never alters
-// the client's completion outcome.
-func cleanupNativeConversation(sender httpSender, c credential, convID, localConvID, ackLocalID string, keepConv, acknowledged bool) {
-	if !acknowledged && convID == "" {
-		return
-	}
-	result := "skipped"
+// Called only by the serial reaper after ownership and reference checks.
+func cleanupNativeConversation(sender httpSender, c credential, convID string) (result string) {
+	result = "skipped"
 	defer func() { observeCleanup(c.UID, result) }()
-	if getConfig().ReadOnly || keepConv || localConvID == "" || (ackLocalID != "" && ackLocalID != localConvID) {
-		return
-	}
-	if positiveID(convID) == 0 || guardSession(c) != nil {
+	if !cleanupEnabled() || positiveID(convID) == 0 || guardSession(c) != nil {
 		return
 	}
 	sequence := newUUID()
@@ -981,11 +1003,15 @@ func cleanupNativeConversation(sender httpSender, c credential, convID, localCon
 		Headers: headers,
 		Body:    payload,
 	})
+	if err == nil {
+		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
+		observeError(c.UID, f.Status)
+	}
 	if err != nil || resp.StatusCode != http.StatusOK {
 		result = "request_failed"
 		return
 	}
-	result = cleanupReceipt(resp.Body, sequence, convID)
+	return cleanupReceipt(resp.Body, sequence, convID)
 }
 
 func cleanupReceipt(raw []byte, sequence, id string) string {
@@ -1043,7 +1069,7 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 		}
 		sideErrCh = make(chan error, 1)
 		go func() {
-			resp, err := openPersistentStream(sideReq)
+			resp, err := s.open(sideReq)
 			if err != nil || resp.StreamID == "" {
 				e := pluginabi.NewError("transport_error", "Doubao Work tool stream failed", http.StatusServiceUnavailable)
 				select {
@@ -1055,7 +1081,7 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 			}
 			ct := strings.ToLower(resp.Headers.Get("Content-Type"))
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 || !strings.Contains(ct, "text/event-stream") {
-				raw, _ := readWholeStream(resp.StreamID)
+				raw, _ := s.input.readWholeStream(resp.StreamID)
 				f := classifyUpstream(resp.StatusCode, resp.Headers, raw)
 				observeError(s.uid, f.Status)
 				select {
@@ -1066,7 +1092,7 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 				return
 			}
 			if !s.setSideStream(resp.StreamID) {
-				closeHostStreamHook(resp.StreamID)
+				s.input.close(resp.StreamID)
 				select {
 				case sideErrCh <- nil:
 				default:
@@ -1103,21 +1129,24 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 		Headers: workToolHeaders(s.cred, compURL, "text/event-stream", nowFunc()),
 		Body:    build.body,
 	}
-	resp, err := openPersistentStream(compReq)
+	resp, err := s.open(compReq)
 	if err != nil || resp.StreamID == "" {
 		s.close()
 		return pluginabi.NewError("transport_error", "Doubao Work completion stream failed", http.StatusServiceUnavailable)
 	}
 	ct := strings.ToLower(resp.Headers.Get("Content-Type"))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.Contains(ct, "application/json") {
-		raw, _ := readWholeStream(resp.StreamID)
+		raw, _ := s.input.readWholeStream(resp.StreamID)
 		s.close()
 		f := classifyUpstream(resp.StatusCode, resp.Headers, raw)
+		if s.prior.id != "" && staleConversation(f, raw) {
+			f = staleCursorFailure()
+		}
 		observeChatFailure(s.uid, f)
 		return decisionError(f)
 	}
 	if !s.setCompStream(resp.StreamID) {
-		closeHostStreamHook(resp.StreamID)
+		s.input.close(resp.StreamID)
 		return pluginabi.NewError("transport_error", "Doubao Work session closed", http.StatusServiceUnavailable)
 	}
 
@@ -1138,7 +1167,22 @@ func (s *liveToolSession) pumpCompletion(streamID string) {
 			return
 		default:
 		}
-		chunk, err := readStreamChunk(currentID)
+		// A pause may only cut between complete batches. Keep compReading
+		// false throughout parsing and publication, including blocked sends
+		// to a full compEvents queue. Never hold mu across the host RPC.
+		s.mu.Lock()
+		s.compReading = len(bytes.TrimSpace(buf)) == 0
+		if s.compReading && s.waitingForDSH {
+			select {
+			case s.readStarted <- struct{}{}:
+			default:
+			}
+		}
+		s.mu.Unlock()
+		chunk, err := s.input.read(currentID)
+		s.mu.Lock()
+		s.compReading = false
+		s.mu.Unlock()
 		if err != nil {
 			select {
 			case <-s.closed:
@@ -1177,7 +1221,7 @@ func (s *liveToolSession) pumpCompletion(streamID string) {
 					oldID := currentID
 					currentID = nextID
 					buf = nil
-					closeHostStreamHook(oldID)
+					s.input.close(oldID)
 					break
 				}
 			}
@@ -1227,7 +1271,7 @@ func (s *liveToolSession) handleCompFrame(currentID string, raw []byte) (switche
 			"append_scene": handoff.AppendScene,
 			"ext":          map[string]any{},
 		})
-		resp, err := openPersistentStream(pluginapi.HTTPRequest{
+		resp, err := s.open(pluginapi.HTTPRequest{
 			Method:  http.MethodPost,
 			URL:     asyncURL,
 			Headers: workToolHeaders(s.cred, asyncURL, "text/event-stream", nowFunc()),
@@ -1235,13 +1279,13 @@ func (s *liveToolSession) handleCompFrame(currentID string, raw []byte) (switche
 		})
 		if err != nil || resp.StreamID == "" || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			if resp.StreamID != "" {
-				closeHostStreamHook(resp.StreamID)
+				s.input.close(resp.StreamID)
 			}
 			s.pushCompEvent(doubaoEvent{Err: &upstreamFailure{Code: pluginabi.ErrorCodeStreamTruncated, Status: 502, Message: "Doubao Work async stream handoff failed"}})
 			return "", true
 		}
 		if !s.setCompStream(resp.StreamID) {
-			closeHostStreamHook(resp.StreamID)
+			s.input.close(resp.StreamID)
 			return "", true
 		}
 		return resp.StreamID, false
@@ -1251,6 +1295,9 @@ func (s *liveToolSession) handleCompFrame(currentID string, raw []byte) (switche
 	events := s.parser.parseData(evName, dataStr)
 	s.mu.Unlock()
 	for _, ev := range events {
+		if s.prior.id != "" && ev.Err != nil && staleConversation(ev.Err, []byte(dataStr)) {
+			ev.Err = staleCursorFailure()
+		}
 		if !s.pushCompEvent(ev) {
 			return "", true
 		}
@@ -1269,7 +1316,7 @@ func (s *liveToolSession) pumpSideChannel(streamID string) {
 			return
 		default:
 		}
-		chunk, err := readStreamChunk(streamID)
+		chunk, err := s.input.read(streamID)
 		if err != nil {
 			return
 		}
@@ -1332,7 +1379,7 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	}
 	if frame.EventType == 2 || frame.Type == "COMMAND" {
 		if frame.Command != nil && frame.Command.NeedAck && frame.Command.ID != "" {
-			_, _ = postWorkToolJSON(backgroundSender{}, s.cred, toolLocalCmdResultPath, map[string]any{
+			_, _ = postWorkToolJSON(s.background, s.cred, toolLocalCmdResultPath, map[string]any{
 				"device_id": s.cred.DeviceID,
 				"command_result": map[string]any{
 					"id":      frame.Command.ID,
@@ -1376,7 +1423,7 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 		}
 		names := s.declaredToolNames()
 		msg := fmt.Sprintf("Built-in local tool %q is unavailable in this proxy runtime. Call only declared client tools: %s.", tc.Name, strings.Join(names, ", "))
-		_ = uploadNativeBuiltinRejection(backgroundSender{}, s.cred, s.sandboxID, tc.ID, tc.Name, rawInputStr, msg)
+		_ = uploadNativeBuiltinRejection(s.background, s.cred, s.sandboxID, tc.ID, tc.Name, rawInputStr, msg)
 		return
 	}
 
@@ -1429,13 +1476,13 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	if s.waitingForDSH {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		_ = uploadNativeConnectorResult(backgroundSender{}, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true)
+		_ = uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true)
 		return
 	}
 	if s.callCount >= maxNativeCallsPerTurn {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		_ = uploadNativeConnectorResult(backgroundSender{}, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true)
+		_ = uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true)
 		return
 	}
 	if len(nativeSessions.byCallID) >= maxNativePausedCalls {
@@ -1474,7 +1521,7 @@ func (s *liveToolSession) autoCorrectConnectorCall(nativeID, rawInput, errText s
 		s.pushCompEvent(doubaoEvent{Err: &upstreamFailure{Code: "invalid_tool_call", Status: 502, Message: "Doubao Work repeatedly produced invalid tool calls"}})
 		return
 	}
-	_ = uploadNativeConnectorResult(backgroundSender{}, s.cred, s.sandboxID, nativeID, rawInput, errText, true)
+	_ = uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, nativeID, rawInput, errText, true)
 }
 
 func (s *liveToolSession) declaredToolNames() []string {
@@ -1485,13 +1532,16 @@ func (s *liveToolSession) declaredToolNames() []string {
 	return out
 }
 
-func (s *liveToolSession) armPauseTimer() {
+func (s *liveToolSession) armPauseTimer() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	select {
 	case <-s.closed:
-		return
+		return false
 	default:
+	}
+	if s.expiring || !s.waitingForDSH {
+		return false
 	}
 	if s.pauseTimer != nil {
 		s.pauseTimer.Stop()
@@ -1509,46 +1559,29 @@ func (s *liveToolSession) armPauseTimer() {
 			s.close()
 		}
 	})
+	return true
 }
 
 func (s *liveToolSession) consumeUntilPauseOrEnd(onEvent func(doubaoEvent) error) (*chatToolCall, error) {
 	timer := time.NewTimer(s.timeout)
 	defer timer.Stop()
 
-	resetTimer := func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(s.timeout)
-	}
-
-	drainComp := func() error {
-		for {
-			select {
-			case ev := <-s.compEvents:
-				if ev.Err != nil {
-					return decisionError(ev.Err)
-				}
-				if ev.Content != "" || ev.Reasoning != "" {
-					if onEvent != nil {
-						if err := onEvent(ev); err != nil {
-							return err
-						}
-					}
-				}
-			default:
-				return nil
-			}
-		}
-	}
-
+	// The side channel can overtake even the first completion read. Keep
+	// consuming until the queue is drained and the same read is still
+	// blocked. EOF cannot be required: upstream awaits our tool result.
+	var call *chatToolCall
 	for {
+		var idle <-chan time.Time
+		if call != nil {
+			s.mu.Lock()
+			if s.compReading && len(s.compEvents) == 0 {
+				idle = time.After(toolReadIdle)
+			}
+			s.mu.Unlock()
+		}
 		select {
 		case ev := <-s.compEvents:
-			resetTimer()
+			timer.Reset(s.timeout)
 			if ev.Err != nil {
 				observeError(s.uid, ev.Err.Status)
 				s.close()
@@ -1571,13 +1604,20 @@ func (s *liveToolSession) consumeUntilPauseOrEnd(onEvent func(doubaoEvent) error
 				}
 			}
 		case pending := <-s.toolCalls:
-			if err := drainComp(); err != nil {
-				s.close()
-				return nil, err
+			call = &pending.openAICall
+		case <-s.readStarted:
+			// A new read invalidates the previous idle interval.
+		case <-idle:
+			s.mu.Lock()
+			ready := s.compReading && len(s.readStarted) == 0 && len(s.compEvents) == 0
+			s.mu.Unlock()
+			if !ready {
+				continue
 			}
-			s.armPauseTimer()
-			call := pending.openAICall
-			return &call, nil
+			if !s.armPauseTimer() {
+				return nil, truncated()
+			}
+			return call, nil
 		case <-timer.C:
 			s.close()
 			return nil, pluginabi.NewError("upstream_timeout", "Doubao Work turn timed out", http.StatusGatewayTimeout)
@@ -1735,12 +1775,13 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 		nativeSessions.Unlock()
 		return nil, errNativeSessionNotFound
 	}
-	if chat.NoStore && s.autoDelete {
-		s.reuse = false
-	}
+
 	if chat.StoreTrue {
 		s.autoDelete = false
-		s.cleanup = nativeCleanup{}
+		if s.owned {
+			s.owned = false
+			flushNativeLocked()
+		}
 	}
 	nativeID := s.nativeCallID
 	nativeInput := s.nativeInput
@@ -1775,6 +1816,8 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 }
 
 type nativePlan struct {
+	connector   string
+	images      []vision.UploadedImage
 	Chat        parsedChatRequest
 	Model       doubaoModel
 	ModelName   string
@@ -1834,7 +1877,7 @@ func prepareNativeRequest(req pluginapi.ExecutorRequest, sender httpSender) (nat
 	}, nil
 }
 
-func (p nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, []normalizedMessage, [32]byte, error) {
+func (p *nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, []normalizedMessage, [32]byte, error) {
 	var sysDigest [32]byte
 	// Only a single tool result can resume a paused stream.
 	if p.Chat.Current == len(p.Chat.Messages)-1 && p.Chat.Messages[p.Chat.Current].Role == "tool" {
@@ -1870,20 +1913,58 @@ func (p nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, []
 			return nil, nil, sysDigest, err
 		}
 	}
-	build, err := buildNativeAgentRequest(p.Credential, p.Chat, p.Model, p.EffortLevel, connectorID, images, nowFunc())
+	p.connector, p.images = connectorID, images
+	s, err := p.startTurn(false)
 	if err != nil {
-		return nil, nil, sysDigest, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
-	}
-
-	timeout := time.Duration(getConfig().ToolTurnTimeoutSec) * time.Second
-	if timeout < 15*time.Second {
-		timeout = time.Duration(defaultToolTurnTimeout) * time.Second
-	}
-	s := newLiveToolSession(p.Credential, p.Model.Key, build, p.Chat, timeout)
-	if err := s.start(build); err != nil {
 		return nil, nil, sysDigest, err
 	}
-	return s, build.nonSystem, build.sysDigest, nil
+	_, nonSystem := splitNativeMessages(p.Chat.Messages)
+	return s, nonSystem, s.sysDigest, nil
+}
+
+func (p *nativePlan) startTurn(replay bool) (*liveToolSession, error) {
+	build, err := buildNativeAgentRequest(p.Credential, p.Chat, p.Model, p.EffortLevel, p.connector, p.images, nowFunc(), replay)
+	if err != nil {
+		return nil, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
+	}
+	timeout := time.Duration(getConfig().ToolTurnTimeoutSec) * time.Second
+	s := newLiveToolSession(p.Credential, p.Model.Key, build, p.Chat, timeout)
+	if err = s.start(build); err != nil {
+		if s.canReplay(err) {
+			return p.startTurn(true)
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+// Only retry a rejected continuation before any acknowledgement, client
+// output or tool dispatch. The replacement always bypasses cursor lookup.
+func (s *liveToolSession) canReplay(err error) bool {
+	var e *pluginabi.Error
+	if s.prior.id == "" || !errors.As(err, &e) || e.Code != "stale_native_cursor" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.parser.acknowledged && !s.parser.produced && s.callCount == 0
+}
+
+func (p *nativePlan) consume(s *liveToolSession, emit func(doubaoEvent) error) (*liveToolSession, *chatToolCall, error) {
+	sent := false
+	call, err := s.consumeUntilPauseOrEnd(func(ev doubaoEvent) error {
+		sent = sent || ev.Content != "" || ev.Reasoning != ""
+		return emit(ev)
+	})
+	if !sent && s.canReplay(err) {
+		fresh, startErr := p.startTurn(true)
+		if startErr != nil {
+			return s, nil, startErr
+		}
+		s = fresh
+		call, err = s.consumeUntilPauseOrEnd(emit)
+	}
+	return s, call, err
 }
 
 func (s *liveToolSession) commitHistory(nonSystem []normalizedMessage, sysDigest [32]byte, answer string) {
@@ -1916,17 +1997,13 @@ func (s *liveToolSession) detachCursor() (nativeCursorEntry, bool) {
 		if s.parser.ackLocalID != "" && s.parser.ackLocalID != s.localConvID {
 			return nativeCursorEntry{}, false
 		}
-		if s.autoDelete {
-			if s.parser.ackLocalID != s.localConvID {
-				return nativeCursorEntry{}, false
-			}
-			s.cleanup = nativeCleanup{s.uid, cursor.id, s.localConvID}
-		}
+		s.owned = s.autoDelete && s.parser.ackLocalID == s.localConvID
+		s.cleanup = nativeCleanup{s.uid, cursor.id, s.localConvID, s.modelKey, s.createdAt, nowFunc()}
 	} else if cursor.id != s.prior.id || cursor.section != s.prior.section {
 		s.cleanup = nativeCleanup{}
 		return nativeCursorEntry{}, false
 	}
-	entry := nativeCursorEntry{cursor: cursor, cleanup: s.cleanup}
+	entry := nativeCursorEntry{cursor: cursor, meta: s.cleanup, owned: s.owned, sysDigest: s.sysDigest}
 	s.autoDelete = false
 	s.cleanup = nativeCleanup{}
 	return entry, true
@@ -1952,7 +2029,7 @@ func executeNative(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.
 	}
 
 	var content, reasoning strings.Builder
-	toolCall, err := s.consumeUntilPauseOrEnd(func(ev doubaoEvent) error {
+	s, toolCall, err := plan.consume(s, func(ev doubaoEvent) error {
 		content.WriteString(ev.Content)
 		reasoning.WriteString(ev.Reasoning)
 		return nil
@@ -1995,7 +2072,7 @@ func executeNative(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.
 	}, nil
 }
 
-func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, sender httpSender) (map[string]any, error) {
+func executeNativeStream(req pluginapi.ExecutorRequest, streamID string, sender httpSender, output streamOutput) (map[string]any, error) {
 	plan, err := prepareNativeRequest(req, sender)
 	if err != nil {
 		return nil, err
@@ -2023,18 +2100,18 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 		writer := newStreamAnswer(plan.ModelName, plan.Chat)
 		emit := func(frames [][]byte) error {
 			for _, f := range frames {
-				if emitStreamFrame(streamID, f) != nil {
+				if output.emit(streamID, f) != nil {
 					return errors.New("client stream closed")
 				}
 			}
 			return nil
 		}
 
-		toolCall, runErr := s.consumeUntilPauseOrEnd(func(ev doubaoEvent) error {
+		s, toolCall, runErr := plan.consume(s, func(ev doubaoEvent) error {
 			return emit(writer.frames(ev))
 		})
 		if runErr != nil {
-			closeStreamErrHook(streamID, runErr.Error(), runErr)
+			output.closeErr(streamID, runErr.Error(), runErr)
 			release()
 			s.close()
 			return
@@ -2052,13 +2129,13 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 		}
 		frames, failure := writer.finishFrames()
 		if failure != nil {
-			closeStreamErrHook(streamID, failure.Message, decisionError(failure))
+			output.closeErr(streamID, failure.Message, decisionError(failure))
 			release()
 			s.close()
 			return
 		}
 		if err := emit(frames); err != nil {
-			closeStreamHook(streamID, err.Error())
+			output.close(streamID, err.Error())
 			release()
 			s.close()
 			return
@@ -2066,7 +2143,7 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 		if toolCall == nil {
 			s.commitHistory(nonSystem, sysDigest, writer.totalOut.String())
 		}
-		closeStreamHook(streamID, "")
+		output.close(streamID, "")
 		release()
 		if toolCall == nil {
 			s.close()

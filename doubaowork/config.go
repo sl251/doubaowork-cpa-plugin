@@ -24,16 +24,19 @@ type config struct {
 	PersistConversations bool   `yaml:"persist_conversations"`
 	// NativeTools enables Doubao Work's native runtime_type=2 connector tool
 	// bridge and agents_md instruction channel for agent clients (e.g. DSH).
-	NativeTools       bool `yaml:"native_tools"`
-	NativeCursorReuse bool `yaml:"native_cursor_reuse"`
-	QueueTimeoutSec   int  `yaml:"queue_timeout_sec"`
-	// AutoDeleteConversations controls whether native_tools automatically
-	// deletes new conversations at turn end or after cursor eviction
-	// (unless the caller explicitly requests store:true). Defaults to true.
-	AutoDeleteConversations *bool  `yaml:"auto_delete_conversations"`
-	BridgeConnectorName     string `yaml:"bridge_connector_name"`
-	BridgeConnectorID       string `yaml:"bridge_connector_id"`
-	ToolTurnTimeoutSec      int    `yaml:"tool_turn_timeout_sec"`
+	NativeTools               bool   `yaml:"native_tools"`
+	NativeCursorReuse         bool   `yaml:"native_cursor_reuse"`
+	QueueTimeoutSec           int    `yaml:"queue_timeout_sec"`
+	CleanupDelaySec           int    `yaml:"cleanup_delay_sec"`
+	CleanupMaxTracked         int    `yaml:"cleanup_max_tracked"`
+	CleanupBatchSize          int    `yaml:"cleanup_batch_size"`
+	CleanupIntervalSec        int    `yaml:"cleanup_interval_sec"`
+	NativeCursorMaxPerAccount int    `yaml:"native_cursor_max_per_account"`
+	VerificationCooldownSec   int    `yaml:"verification_cooldown_sec"`
+	AutoDeleteConversations   *bool  `yaml:"auto_delete_conversations"`
+	BridgeConnectorName       string `yaml:"bridge_connector_name"`
+	BridgeConnectorID         string `yaml:"bridge_connector_id"`
+	ToolTurnTimeoutSec        int    `yaml:"tool_turn_timeout_sec"`
 	// UTF-8 size of the serialized history and tools, not the model's token window.
 	MaxPromptKiB int `yaml:"max_prompt_kib"`
 	// MaxConcurrency bounds simultaneous chat requests per credential.
@@ -56,6 +59,13 @@ var currentConfig = defaults()
 
 func defaults() config {
 	return config{
+		CleanupDelaySec:           7200,
+		CleanupMaxTracked:         32,
+		CleanupBatchSize:          5,
+		CleanupIntervalSec:        300,
+		NativeCursorMaxPerAccount: 64,
+		VerificationCooldownSec:   300,
+
 		MaxConcurrency:      1,
 		QueueTimeoutSec:     defaultQueueTimeout,
 		MaxPromptKiB:        defaultPromptKiB,
@@ -84,6 +94,21 @@ func configure(raw []byte) error {
 	if len(raw) > 0 {
 		if err := yaml.Unmarshal(raw, &c); err != nil {
 			return fmt.Errorf("invalid plugin configuration")
+		}
+	}
+	for _, limit := range []struct {
+		name             string
+		value, low, high int
+	}{
+		{"cleanup_delay_sec", c.CleanupDelaySec, 60, 86400},
+		{"cleanup_max_tracked", c.CleanupMaxTracked, 1, 4096},
+		{"cleanup_batch_size", c.CleanupBatchSize, 1, 20},
+		{"cleanup_interval_sec", c.CleanupIntervalSec, 60, 3600},
+		{"native_cursor_max_per_account", c.NativeCursorMaxPerAccount, 1, 512},
+		{"verification_cooldown_sec", c.VerificationCooldownSec, 60, 3600},
+	} {
+		if limit.value < limit.low || limit.value > limit.high {
+			return fmt.Errorf("invalid doubaowork plugin configuration: %s must be %d-%d", limit.name, limit.low, limit.high)
 		}
 	}
 	if c.MaxConcurrency < 1 || c.MaxConcurrency > 10 {
@@ -165,7 +190,7 @@ func configure(raw []byte) error {
 	if v != conversations.vault {
 		conversations.vault.close()
 	}
-	if reset || old.NativeTools != c.NativeTools || old.NativeCursorReuse != c.NativeCursorReuse || old.autoDeleteNative() != c.autoDeleteNative() || old.BridgeConnectorName != c.BridgeConnectorName || old.BridgeConnectorID != c.BridgeConnectorID {
+	if reset || old.NativeCursorMaxPerAccount != c.NativeCursorMaxPerAccount || old.NativeTools != c.NativeTools || old.NativeCursorReuse != c.NativeCursorReuse || old.autoDeleteNative() != c.autoDeleteNative() || old.BridgeConnectorName != c.BridgeConnectorName || old.BridgeConnectorID != c.BridgeConnectorID {
 		conversations.epoch++
 		resetNativeSessions()
 	}
@@ -173,6 +198,7 @@ func configure(raw []byte) error {
 	configMu.Lock()
 	currentConfig = c
 	configMu.Unlock()
+	loadNativeState(c)
 	return nil
 }
 

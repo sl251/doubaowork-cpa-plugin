@@ -356,9 +356,6 @@ func TestStreamCommitsOnlyAfterDelivery(t *testing.T) {
 }
 
 func checkStreamCommit(t *testing.T, persist bool) {
-	t.Cleanup(func() {
-		emitStreamFrame, closeStreamHook, closeStreamErrHook = emitStreamChunk, closeStream, closeStreamWithError
-	})
 	for _, abort := range []bool{false, true} {
 		var req pluginapi.ExecutorRequest
 		var cfg []byte
@@ -376,9 +373,9 @@ func checkStreamCommit(t *testing.T, persist bool) {
 		sse := nativeReply(p.Turn.local, p.Turn.queries[0], 1, 2)
 		sse = strings.Replace(sse, "STREAM_MSG_NOTIFY", "FULL_MSG_NOTIFY", 1)
 		sse = strings.Replace(sse, `"meta":`, `"message":`, 1)
-		closeStreamHook = func(string, string) {}
-		closeStreamErrHook = func(_ string, _ string, e error) { t.Error(e) }
-		emitStreamFrame = func(_ string, b []byte) error {
+		pump.output.close = func(string, string) {}
+		pump.output.closeErr = func(_ string, _ string, e error) { t.Error(e) }
+		pump.output.emit = func(_ string, b []byte) error {
 			if p.Turn.slot.previous.id != "" {
 				t.Fatal("early commit")
 			}

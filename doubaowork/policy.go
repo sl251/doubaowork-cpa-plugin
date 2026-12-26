@@ -144,14 +144,22 @@ func updatePolicy(change func(*journal) bool) error {
 	if err != nil {
 		return err
 	}
-	if err = os.MkdirAll(dir, 0700); err != nil {
+	if err = writeStateFile(dir, "policy.json", b); err != nil {
+		return err
+	}
+	policyStore.data = next
+	return nil
+}
+
+func writeStateFile(dir, name string, b []byte) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	stat, err := os.Lstat(dir)
 	if err != nil || !stat.IsDir() || stat.Mode().Perm()&0077 != 0 {
 		return errors.New("insecure state directory")
 	}
-	f, err := os.CreateTemp(dir, ".policy-")
+	f, err := os.CreateTemp(dir, "."+name+"-")
 	if err != nil {
 		return err
 	}
@@ -167,10 +175,9 @@ func updatePolicy(change func(*journal) bool) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = os.Rename(temp, filepath.Join(dir, "policy.json")); err != nil {
+	if err = os.Rename(temp, filepath.Join(dir, name)); err != nil {
 		return err
 	}
-	policyStore.data = next
 	root, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -203,17 +210,20 @@ type cleanupStats struct {
 }
 
 type accountObservation struct {
-	Activity activityView                  `json:"activity"`
-	Balance  *float64                      `json:"balance,omitempty"`
-	Monthly  *monthlyUsage                 `json:"monthly,omitempty"`
-	Quota    *pluginapi.QuotaFetchResponse `json:"quota,omitempty"`
-	Cleanup  *cleanupStats                 `json:"cleanup,omitempty"`
-	At       time.Time                     `json:"quota_at"`
-	Expires  string                        `json:"plan_expires,omitempty"`
-	Stale    bool                          `json:"quota_stale"`
-	Paused   bool                          `json:"paused"`
-	Status   string                        `json:"status,omitempty"`
-	Cooldown time.Time                     `json:"cooldown"`
+	verificationSince, nextProbe time.Time
+	probeFailures                int
+	probing                      bool
+	Activity                     activityView                  `json:"activity"`
+	Balance                      *float64                      `json:"balance,omitempty"`
+	Monthly                      *monthlyUsage                 `json:"monthly,omitempty"`
+	Quota                        *pluginapi.QuotaFetchResponse `json:"quota,omitempty"`
+	Cleanup                      *cleanupStats                 `json:"cleanup,omitempty"`
+	At                           time.Time                     `json:"quota_at"`
+	Expires                      string                        `json:"plan_expires,omitempty"`
+	Stale                        bool                          `json:"quota_stale"`
+	Paused                       bool                          `json:"paused"`
+	Status                       string                        `json:"status,omitempty"`
+	Cooldown                     time.Time                     `json:"cooldown"`
 }
 
 var accountsRuntime = struct {
@@ -276,10 +286,20 @@ func observeError(uid string, status int) {
 	o := accountsRuntime.byKey[key]
 	switch status {
 	case 401:
+		o.resetVerification()
 		o.Status = "reauth_required"
 	case 403:
+		if o.Status == "reauth_required" {
+			return
+		}
 		o.Status = "verification_required"
+		o.verificationSince = nowFunc()
+		o.nextProbe = o.verificationSince.Add(time.Duration(getConfig().VerificationCooldownSec) * time.Second)
+		o.probeFailures = 0
 	case 429:
+		if o.Status == "verification_required" || o.Status == "reauth_required" {
+			return
+		}
 		o.Status = "cooldown"
 		o.Cooldown = nowFunc().Add(30 * time.Second)
 	}
@@ -316,7 +336,7 @@ func observeBalance(uid string, q pluginapi.QuotaFetchResponse, summary doubaoQu
 				}
 				return true
 			})
-			if err != nil {
+			if err != nil && o.Status != "reauth_required" && o.Status != "verification_required" {
 				o.Status = "persistence_error"
 			}
 		}
@@ -324,7 +344,7 @@ func observeBalance(uid string, q pluginapi.QuotaFetchResponse, summary doubaoQu
 	accountsRuntime.byKey[key] = o
 }
 
-// A challenge must not trigger automatic probes or a different account.
+// Explicit sign-in supersedes an outstanding verification probe.
 func restoredLogin(uid string) error {
 	if err := forgetConversations(accountKey(uid)); err != nil {
 		return err
@@ -333,6 +353,7 @@ func restoredLogin(uid string) error {
 	key := accountKey(uid)
 	o := accountsRuntime.byKey[key]
 	if o.Status == "reauth_required" || o.Status == "verification_required" {
+		o.resetVerification()
 		o.Status = ""
 		accountsRuntime.byKey[key] = o
 	}
@@ -348,7 +369,8 @@ func guardSession(c credential) error {
 		return pluginabiError("reauth_required", "Doubao Work sign-in expired", 401)
 	}
 	if o.Status == "verification_required" {
-		return pluginabiError("verification_required", "manual verification and re-authorization required", 403)
+		left := o.nextProbe.Sub(nowFunc())
+		return decisionError(&upstreamFailure{Code: "verification_required", Message: "Doubao Work verification pending", Status: 403, CredentialScoped: true, RetryAfter: max(30, int((left+time.Second-1)/time.Second))})
 	}
 	if left := o.Cooldown.Sub(nowFunc()); left > 0 {
 		return decisionError(&upstreamFailure{Code: "rate_limited", Status: 429, Message: "Doubao Work temporary cooldown", CredentialScoped: true, RetryAfter: int((left + time.Second - 1) / time.Second)})

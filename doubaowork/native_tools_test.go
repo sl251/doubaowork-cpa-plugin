@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -86,11 +87,7 @@ func newMockNativeEnv(t *testing.T) *mockNativeEnv {
 
 	origOpen := openPersistentStream
 	origBG := doBackgroundHTTP
-	origRead := readStreamChunk
-	origClose := closeHostStreamHook
-	origEmit := emitStreamFrame
-	origStreamClose := closeStreamHook
-	origStreamErr := closeStreamErrHook
+	origInput := hostInput
 
 	openPersistentStream = func(req pluginapi.HTTPRequest) (hostStreamResponse, error) {
 		pipe := newMockStreamPipe()
@@ -119,7 +116,7 @@ func newMockNativeEnv(t *testing.T) *mockNativeEnv {
 		return env.handleHTTP(req)
 	}
 
-	readStreamChunk = func(id string) (hostReadResponse, error) {
+	hostInput.read = func(id string) (hostReadResponse, error) {
 		env.mu.Lock()
 		pipe := env.pipes[id]
 		env.mu.Unlock()
@@ -129,7 +126,7 @@ func newMockNativeEnv(t *testing.T) *mockNativeEnv {
 		return pipe.read()
 	}
 
-	closeHostStreamHook = func(id string) {
+	hostInput.close = func(id string) {
 		env.mu.Lock()
 		pipe := env.pipes[id]
 		env.closedIDs[id] = true
@@ -143,11 +140,7 @@ func newMockNativeEnv(t *testing.T) *mockNativeEnv {
 		resetNativeSessions()
 		openPersistentStream = origOpen
 		doBackgroundHTTP = origBG
-		readStreamChunk = origRead
-		closeHostStreamHook = origClose
-		emitStreamFrame = origEmit
-		closeStreamHook = origStreamClose
-		closeStreamErrHook = origStreamErr
+		hostInput = origInput
 		clearModelCache()
 		_ = configure(nil)
 	})
@@ -270,6 +263,64 @@ func TestNativeBridgeConnectorLifecycle(t *testing.T) {
 	if err != nil || id3 != "9988776655" || enableCalls != 1 {
 		t.Fatalf("enable failed: id=%q err=%v enable=%d", id3, err, enableCalls)
 	}
+}
+
+func TestNativePauseWaitsForCompletionBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newLiveToolSession(testCredential(), "model", nativeBuildResult{}, parsedChatRequest{}, time.Minute)
+		pipe := newMockStreamPipe()
+		s.input = streamInput{
+			read:  func(string) (hostReadResponse, error) { return pipe.read() },
+			close: func(string) { pipe.close() },
+		}
+		s.compStreamID = "completion"
+		defer s.close()
+
+		// The side pump wins before the completion pump even starts.
+		s.waitingForDSH = true
+		s.activeCallID = "call_first"
+		s.toolCalls <- nativePendingCall{openAICall: chatToolCall{ID: s.activeCallID}}
+		done := make(chan struct{})
+		var text, reasoning strings.Builder
+		var call *chatToolCall
+		var err error
+		go func() {
+			defer close(done)
+			call, err = s.consumeUntilPauseOrEnd(func(ev doubaoEvent) error {
+				text.WriteString(ev.Content)
+				reasoning.WriteString(ev.Reasoning)
+				return nil
+			})
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("tool overtook the completion pump")
+		default:
+		}
+
+		// Even a blocked read is not a pause boundary inside an SSE frame.
+		const thinking = `{"message_id":"a","content":[{"block_id":"r","block_type":10040,"content":{"text_block":{"text":"thinking"}}}]}`
+		pipe.send("event: STREAM_MSG_NOTIFY\ndata: " + thinking + "\n\nevent: CHUNK_DELTA\ndata: ")
+		go s.pumpCompletion(s.compStreamID)
+		synctest.Wait()
+		<-time.After(2 * toolReadIdle) // virtual clock
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("tool split an incomplete SSE frame")
+		default:
+		}
+
+		// A single read can produce more deltas than the event queue holds.
+		n := cap(s.compEvents) + 1
+		const delta = "event: CHUNK_DELTA\ndata: {\"text\":\"y\"}\n\n"
+		pipe.send("{\"text\":\"x\"}\n\n" + strings.Repeat(delta, n))
+		<-done
+		if err != nil || call == nil || call.ID != "call_first" || reasoning.String() != "thinking" || text.String() != "x"+strings.Repeat("y", n) {
+			t.Fatalf("pause lost events: call=%v err=%v reasoning=%q content=%q", call, err, reasoning.String(), text.String())
+		}
+	})
 }
 
 func TestNativeDSHStreamingMultiToolAndContinuation(t *testing.T) {
@@ -414,28 +465,29 @@ func TestNativeDSHStreamingMultiToolAndContinuation(t *testing.T) {
 
 	collectStream := func(payload []byte) (string, string, []chatToolCall, string) {
 		t.Helper()
-		var mu sync.Mutex
+		var output streamOutput
 		var frames []string
 		done := make(chan string, 1)
-		emitStreamFrame = func(_ string, b []byte) error {
-			mu.Lock()
+		output.emit = func(_ string, b []byte) error {
 			frames = append(frames, string(b))
-			mu.Unlock()
 			return nil
 		}
-		closeStreamHook = func(_ string, errMsg string) { done <- errMsg }
-		closeStreamErrHook = func(_ string, errMsg string, _ error) { done <- errMsg }
+		output.close = func(_ string, errMsg string) { done <- errMsg }
+		output.closeErr = func(_ string, errMsg string, _ error) { done <- errMsg }
 
 		req := pluginapi.ExecutorRequest{
 			StorageJSON: credJSON,
 			Model:       "doubao-auto",
 			Payload:     payload,
 		}
-		if _, err := executeStream(req, "cb-1", "out-1", env.sender()); err != nil {
+		if _, err := executeStreamWithOutput(req, "cb-1", "out-1", env.sender(), output); err != nil {
 			t.Fatalf("executeStream failed: %v", err)
 		}
 		if errMsg := <-done; errMsg != "" {
 			t.Fatalf("stream closed with error: %s", errMsg)
+		}
+		if len(frames) == 0 || frames[len(frames)-1] != "data: [DONE]\n\n" {
+			t.Fatal("stream closed before [DONE]")
 		}
 		var text, reasoning, finish string
 		var calls []chatToolCall
@@ -490,7 +542,10 @@ func TestNativeDSHStreamingMultiToolAndContinuation(t *testing.T) {
 		{"role":"assistant","content":"I will read it.","tool_calls":` + string(call1JSON) + `},
 		{"role":"tool","tool_call_id":` + fmt.Sprintf("%q", calls1[0].ID) + `,"content":"HOST_MARKER_42"}
 	]}`)
-	_, _, calls2, fin2 := collectStream(p2)
+	txt2, rsn2, calls2, fin2 := collectStream(p2)
+	if txt2 != "" || rsn2 != "" {
+		t.Fatalf("pre-tool output leaked into step 2: txt=%q rsn=%q", txt2, rsn2)
+	}
 	if fin2 != "tool_calls" || len(calls2) != 1 || calls2[0].Function.Name != "ping_zero" || calls2[0].Function.Arguments != "{}" {
 		t.Fatalf("unexpected step 2: calls=%+v fin=%q", calls2, fin2)
 	}
@@ -652,7 +707,7 @@ func TestNativeAutoDeleteLifecycleAndSafety(t *testing.T) {
 
 			switch thisTurn {
 			case 1:
-				// Multi-tool turn: must NOT delete mid-turn, MUST delete once finished!
+				// Multi-tool turn: must NOT delete mid-turn, queue once finished.
 				go func() {
 					pipe.send(fmt.Sprintf("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"38000000000000777\",\"local_conversation_id\":%q,\"section_id\":\"7701\"},\"query_list\":[{\"local_message_id\":\"m\",\"question_id\":\"q1\",\"message_index\":\"1\"}]}\n\n", localConv))
 					pipe.send("event: STREAM_MSG_NOTIFY\ndata: {\"meta\":{\"conversation_id\":\"38000000000000777\",\"section_id\":\"7701\",\"user_type\":2,\"index_in_conv\":2}}\n\n")
@@ -671,7 +726,7 @@ func TestNativeAutoDeleteLifecycleAndSafety(t *testing.T) {
 					pipe.end()
 				}()
 			case 3:
-				// Mid-turn error after SSE_ACK -> MUST still auto-delete orphaned conversation!
+				// Mid-turn error after SSE_ACK -> queue the orphan.
 				go func() {
 					pipe.send(fmt.Sprintf("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"38000000000000779\",\"local_conversation_id\":%q,\"section_id\":\"7703\"},\"query_list\":[{\"local_message_id\":\"m\",\"question_id\":\"q3\",\"message_index\":\"1\"}]}\n\n", localConv))
 					pipe.send("event: STREAM_ERROR\ndata: {\"error_code\":500,\"error_msg\":\"boom\"}\n\n")
@@ -719,7 +774,7 @@ func TestNativeAutoDeleteLifecycleAndSafety(t *testing.T) {
 		t.Fatalf("conversation deleted prematurely during active tool wait: %d", midDeletes)
 	}
 
-	// Step 1b: submit tool result -> finishes and deletes 38000000000000777!
+	// Step 1b: submit tool result -> finishes and queues 38000000000000777!
 	tcJSON, _ := json.Marshal(resp1.Choices[0].Message.ToolCalls)
 	r1b, err := execute(pluginapi.ExecutorRequest{
 		StorageJSON: credJSON,
@@ -729,6 +784,12 @@ func TestNativeAutoDeleteLifecycleAndSafety(t *testing.T) {
 	if err != nil || !strings.Contains(string(r1b.Payload), "Cleaned turn 1") {
 		t.Fatalf("step 1b failed: err=%v payload=%s", err, string(r1b.Payload))
 	}
+	if len(env.deletes) != 0 || len(nativeSessions.pending) != 1 {
+		t.Fatal("expected delayed cleanup")
+	}
+	ctl := testControl(t, map[string][]byte{"mock.json": credJSON})
+	ctl.sender = env.sender()
+	drainNativeCleanupAt(ctl, nil, nowFunc().Add(3*time.Hour))
 	env.mu.Lock()
 	if len(env.deletes) != 1 || env.deletes[0].Headers.Get("Content-Type") != "application/json; encoding=utf-8" || !validNativeDeleteRequest(env.deletes[0].Body, "38000000000000777") {
 		env.mu.Unlock()
@@ -752,7 +813,7 @@ func TestNativeAutoDeleteLifecycleAndSafety(t *testing.T) {
 	}
 	env.mu.Unlock()
 
-	// Step 3: mid-turn error -> MUST delete 38000000000000779!
+	// Step 3: mid-turn error -> queue 38000000000000779.
 	if _, err := execute(pluginapi.ExecutorRequest{
 		StorageJSON: credJSON,
 		Model:       "doubao-auto",
@@ -760,6 +821,10 @@ func TestNativeAutoDeleteLifecycleAndSafety(t *testing.T) {
 	}, env.sender()); err == nil {
 		t.Fatal("expected error on STREAM_ERROR")
 	}
+	if len(env.deletes) != 1 || len(nativeSessions.pending) != 1 {
+		t.Fatal("orphan cleanup must be delayed")
+	}
+	drainNativeCleanupAt(ctl, nil, nowFunc().Add(3*time.Hour))
 	env.mu.Lock()
 	if len(env.deletes) != 2 || !validNativeDeleteRequest(env.deletes[1].Body, "38000000000000779") {
 		env.mu.Unlock()

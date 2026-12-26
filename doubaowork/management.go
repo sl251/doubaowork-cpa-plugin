@@ -331,7 +331,19 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 			views = append(views, accountView(a))
 		}
 		cfg := getConfig()
-		return adminJSON(200, map[string]any{"accounts": views, "version": pluginVersion, "settings": policySnapshot().Settings, "concurrency": cfg.MaxConcurrency, "max_prompt_kib": cfg.MaxPromptKiB, "read_only": cfg.ReadOnly, "today": workDate(nowFunc())})
+		return adminJSON(200, map[string]any{"accounts": views, "version": pluginVersion, "settings": policySnapshot().Settings, "concurrency": cfg.MaxConcurrency, "max_prompt_kib": cfg.MaxPromptKiB, "read_only": cfg.ReadOnly, "today": workDate(nowFunc()),
+			// CPA owns these settings. Keep them separate from editable journal preferences.
+			"native_config": map[string]any{
+				"native_tools":                  cfg.NativeTools,
+				"auto_delete_conversations":     cfg.autoDeleteNative(),
+				"cleanup_delay_sec":             cfg.CleanupDelaySec,
+				"cleanup_interval_sec":          cfg.CleanupIntervalSec,
+				"cleanup_max_tracked":           cfg.CleanupMaxTracked,
+				"cleanup_batch_size":            cfg.CleanupBatchSize,
+				"native_cursor_max_per_account": cfg.NativeCursorMaxPerAccount,
+				"verification_cooldown_sec":     cfg.VerificationCooldownSec,
+			},
+		})
 	}
 	if len(cmd.IDs) == 0 || len(cmd.IDs) > 40 || action == "status" && (len(cmd.IDs) != 1 || cmd.Disabled == nil) || action == "checkin" && !cmd.Confirm {
 		return adminFailure(400, "invalid_selection")

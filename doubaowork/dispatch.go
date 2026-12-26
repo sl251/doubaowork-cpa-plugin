@@ -83,13 +83,19 @@ func registration() any {
 				{Name: "state_dir", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Absolute path to a private 0700 directory for settings, receipts and optional conversation state."},
 				{Name: "persist_conversations", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Resume opt-in Work chats across restarts for 7 days of inactivity. Requires an existing private state_dir."},
 				{Name: "native_tools", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Enable native Doubao Work runtime_type=2 connector tool calling and agents_md instructions for coding agents (e.g. DSH)."},
-				{Name: "auto_delete_conversations", Type: pluginapi.ConfigFieldTypeBoolean, Default: true, Description: "Clean up new native conversations except store:true. Cursor reuse delays cleanup until idle expiry or eviction."},
+				{Name: "auto_delete_conversations", Type: pluginapi.ConfigFieldTypeBoolean, Default: true, Description: "Enable delayed cleanup of unreferenced native conversations except store:true."},
 				{Name: "native_cursor_reuse", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Reuse native cursors for 6 hours of inactivity with an explicit session ID or prompt_cache_key. Requires native_tools."},
+				{Name: "cleanup_delay_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().CleanupDelaySec, Description: "Idle seconds before native cleanup (60-86400)."},
+				{Name: "cleanup_max_tracked", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().CleanupMaxTracked, Description: "Soft limit per account for pending cleanup (1-4096)."},
+				{Name: "cleanup_batch_size", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().CleanupBatchSize, Description: "Maximum deletions per account per scan (1-20)."},
+				{Name: "cleanup_interval_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().CleanupIntervalSec, Description: "Seconds between cleanup scans (60-3600)."},
+				{Name: "native_cursor_max_per_account", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().NativeCursorMaxPerAccount, Description: "Maximum native cursors per account (1-512)."},
+				{Name: "verification_cooldown_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().VerificationCooldownSec, Description: "Seconds before read-only verification check (60-3600)."},
 				{Name: "queue_timeout_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultQueueTimeout, Description: "Maximum seconds to wait for an account chat slot (1-300)."},
 				{Name: "bridge_connector_name", Type: pluginapi.ConfigFieldTypeString, Default: defaultBridgeName, Description: "Personal placeholder connector name used to route native tool calls (auto-discovered or created once)."},
 				{Name: "bridge_connector_id", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Optional explicit personal connector ID; leave empty to auto-discover by bridge_connector_name."},
 				{Name: "tool_turn_timeout_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultToolTurnTimeout, Description: "Maximum seconds a paused native tool turn waits for caller tool_result submission (15-600)."},
-				{Name: "read_only", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Allow metadata queries only. Disable generation, sign-in, imports, background tasks and credential changes."},
+				{Name: "read_only", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Allow metadata queries only. Disable generation, sign-in, imports, background writes and credential changes."},
 				{Name: "max_prompt_kib", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultPromptKiB, Description: "Serialized prompt limit in KiB, including tools (1-2048). Does not change the model context window."},
 				{
 					Name:        "max_concurrency",
@@ -151,6 +157,7 @@ func handleMethod(method string, raw []byte) (any, error) {
 	case "plugin.quiesce", "plugin.shutdown":
 		stopWorker()
 		closeAllNativeSessions()
+		flushNativeState()
 		if method == "plugin.shutdown" {
 			forgetConversations("")
 		}
@@ -294,13 +301,15 @@ func handleMethod(method string, raw []byte) (any, error) {
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
 		}
-		return execute(r.ExecutorRequest, cpaSender{callbackID: r.CallbackID})
+		v, err := execute(r.ExecutorRequest, cpaSender{callbackID: r.CallbackID})
+		return v, executorCooldown(err)
 	case "executor.execute_stream":
 		var r rpcExecution
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
 		}
-		return executeStream(r.ExecutorRequest, r.CallbackID, r.StreamID, cpaSender{callbackID: r.CallbackID})
+		v, err := executeStream(r.ExecutorRequest, r.CallbackID, r.StreamID, cpaSender{callbackID: r.CallbackID})
+		return v, executorCooldown(err)
 	case "executor.count_tokens":
 		return countTokens()
 	case "executor.http_request":

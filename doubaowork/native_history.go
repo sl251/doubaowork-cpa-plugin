@@ -11,41 +11,50 @@ import (
 )
 
 // Host affinity can be inferred from a common prompt. Only explicit client
-// signals qualify a conversation for deferred deletion.
+// signals qualify a conversation for scoped cursor reuse.
 func nativeScope(req pluginapi.ExecutorRequest, chat parsedChatRequest) ([32]byte, bool) {
 	caller, _ := req.Metadata[pluginapi.CallerScopeMetadataKey].(string)
-	id, err := sessionSignal(req, chat.SessionID)
+	var body struct {
+		Session       string `json:"session_id"`
+		Alias         string `json:"sessionId"`
+		XSession      string `json:"X-Session-Id"`
+		SessionHeader string `json:"Session-Id"`
+		Key           string `json:"prompt_cache_key"`
+	}
+	raw := req.OriginalRequest
+	if len(raw) == 0 {
+		raw = req.Payload
+	}
+	id := chat.SessionID
+	validBody := json.Unmarshal(raw, &body) == nil
+	if validBody {
+		for _, v := range []string{body.Session, body.Alias, body.XSession, body.SessionHeader} {
+			if v == "" {
+				continue
+			}
+			if id != "" && id != v {
+				return fingerprint([]string{caller, "conflict"}), false
+			}
+			id = v
+		}
+	}
+	id, err := sessionSignal(req, id)
 	kind := "session"
-	if err == nil && id == "" {
-		kind = "prompt_cache_key"
-		var body struct {
-			Key string `json:"prompt_cache_key"`
-		}
-		raw := req.OriginalRequest
-		if len(raw) == 0 {
-			raw = req.Payload
-		}
-		if json.Unmarshal(raw, &body) == nil && len(body.Key) <= 256 && strings.TrimSpace(body.Key) == body.Key {
-			id = body.Key
-		}
+	if validBody && err == nil && id == "" && len(body.Key) <= 256 && strings.TrimSpace(body.Key) == body.Key {
+		kind, id = "prompt_cache_key", body.Key
 	}
 	return fingerprint([]string{caller, kind, id}), err == nil && id != ""
 }
 
-// The only deletion authority is a matching creation ACK. Transfer it along
-// with the cursor, never cache credentials or infer ownership from a reply.
-type nativeCleanup struct {
-	uid, id, local string
-}
-
 type nativeCursorEntry struct {
-	cursor  workCursor
-	expires time.Time
-	cleanup nativeCleanup
+	cursor    workCursor
+	expires   time.Time
+	meta      nativeCleanup
+	sysDigest [32]byte
+	owned     bool // Only a matching creation ACK grants cleanup authority. store:true revokes it.
 }
 
-// A continuation consumes its prefix. While in flight (including paused
-// tools) the cursor cannot be leased twice or evicted by the reaper.
+// A continuation consumes its prefix. A leased cursor is never a cleanup candidate.
 func takeNativeCursor(key [32]byte, now time.Time) nativeCursorEntry {
 	nativeSessions.Lock()
 	defer nativeSessions.Unlock()
@@ -54,16 +63,19 @@ func takeNativeCursor(key [32]byte, now time.Time) nativeCursorEntry {
 		return nativeCursorEntry{}
 	}
 	delete(nativeSessions.history, key)
+	nativeSessions.cursorDirty = true
 	if !now.Before(entry.expires) {
-		queueCleanupLocked(entry.cleanup)
+		retireNativeLocked(entry)
+		flushPendingLocked()
 		return nativeCursorEntry{}
 	}
 	return entry
 }
 
-func queueCleanupLocked(job nativeCleanup) {
-	if job.id != "" && len(nativeSessions.pending) < maxNativeHistoryEntries {
-		nativeSessions.pending = append(nativeSessions.pending, job)
+func retireNativeLocked(entry nativeCursorEntry) {
+	nativeSessions.cursorDirty = true
+	if entry.owned {
+		queueCleanupLocked(entry.meta)
 	}
 }
 
@@ -71,7 +83,7 @@ func expireHistoryLocked(now time.Time) {
 	for k, v := range nativeSessions.history {
 		if !now.Before(v.expires) {
 			delete(nativeSessions.history, k)
-			queueCleanupLocked(v.cleanup)
+			retireNativeLocked(v)
 		}
 	}
 }
@@ -79,62 +91,43 @@ func expireHistoryLocked(now time.Time) {
 func saveNativeCursor(key [32]byte, entry nativeCursorEntry, now time.Time) {
 	nativeSessions.Lock()
 	defer nativeSessions.Unlock()
-	if old, ok := nativeSessions.history[key]; ok {
-		if old.cursor.id != entry.cursor.id {
-			queueCleanupLocked(old.cleanup)
-		}
-		delete(nativeSessions.history, key)
+	if old, ok := nativeSessions.history[key]; ok && old.cursor.id != entry.cursor.id {
+		retireNativeLocked(old)
 	}
-	if len(nativeSessions.history) >= maxNativeHistoryEntries {
+	entry.meta.LastUsed = now
+	entry.expires = now.Add(nativeHistoryTTL)
+	cancelCleanupLocked(entry.meta.remote())
+	nativeSessions.history[key] = entry
+	nativeSessions.cursorDirty = true
+	if len(nativeSessions.history) > maxNativeHistoryEntries {
 		expireHistoryLocked(now)
 	}
-	if len(nativeSessions.history) >= maxNativeHistoryEntries {
-		var oldest [32]byte
-		var expiry time.Time
-		for k, v := range nativeSessions.history {
-			if expiry.IsZero() || v.expires.Before(expiry) {
-				oldest, expiry = k, v.expires
-			}
-		}
-		queueCleanupLocked(nativeSessions.history[oldest].cleanup)
-		delete(nativeSessions.history, oldest)
+	if entry.meta.UID != "" {
+		trimNativeLocked(entry.meta.UID, getConfig().NativeCursorMaxPerAccount)
 	}
-	entry.expires = now.Add(nativeHistoryTTL)
-	nativeSessions.history[key] = entry
+	if len(nativeSessions.history) > maxNativeHistoryEntries {
+		trimNativeLocked("", maxNativeHistoryEntries)
+	}
+	flushPendingLocked()
 }
 
-// The minute worker processes a bounded batch serially. Resolve credentials
-// from CPA at cleanup time so removed or disabled accounts are skipped.
-func drainNativeCleanup(ctl control, stop <-chan struct{}) {
-	cfg := getConfig()
-	if cfg.ReadOnly || !cfg.NativeTools || !cfg.NativeCursorReuse || !cfg.autoDeleteNative() {
-		return
-	}
-	nativeSessions.Lock()
-	n := min(len(nativeSessions.pending), 32)
-	batch := append([]nativeCleanup(nil), nativeSessions.pending[:n]...)
-	clear(nativeSessions.pending[:n])
-	nativeSessions.pending = nativeSessions.pending[n:]
-	nativeSessions.Unlock()
-	if n == 0 {
-		return
-	}
-	accounts, err := ctl.accounts()
-	if err != nil {
-		return
-	}
-	for _, job := range batch {
-		select {
-		case <-stop:
-			return
-		default:
+func trimNativeLocked(uid string, limit int) {
+	var oldest [32]byte
+	var expiry time.Time
+	count := 0
+	for k, v := range nativeSessions.history {
+		if uid != "" && v.meta.UID != uid {
+			continue
 		}
-		for _, a := range accounts {
-			if a.c.UID == job.uid && !a.disabled() {
-				cleanupNativeConversation(ctl.sender, a.c, job.id, job.local, job.local, false, true)
-				break
-			}
+		count++
+		if expiry.IsZero() || v.expires.Before(expiry) {
+			oldest, expiry = k, v.expires
 		}
+	}
+	if count > limit {
+		entry := nativeSessions.history[oldest]
+		delete(nativeSessions.history, oldest)
+		retireNativeLocked(entry)
 	}
 }
 
@@ -171,4 +164,45 @@ func (s cleanupSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, er
 	close(finished)
 	<-joined
 	return out, err
+}
+
+func staleCursorFailure() *upstreamFailure {
+	return &upstreamFailure{Code: "stale_native_cursor", Status: 502, Message: "Doubao Work conversation unavailable"}
+}
+
+func staleConversation(f *upstreamFailure, raw []byte) bool {
+	if f.Status == 401 || f.Status == 403 || f.Status == 429 {
+		return false
+	}
+	if f.Status == 404 || f.Status == 410 {
+		return true
+	}
+	var detail struct {
+		Code      string `json:"code"`
+		ErrorCode string `json:"error_code"`
+		Message   string `json:"message"`
+		Msg       string `json:"msg"`
+		ErrorMsg  string `json:"error_msg"`
+		Error     struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+		Details struct {
+			Message string `json:"error_message"`
+		} `json:"error_details"`
+	}
+	_ = json.Unmarshal(raw, &detail)
+	for _, msg := range []string{detail.Code, detail.ErrorCode, detail.Message, detail.Msg, detail.ErrorMsg, detail.Error.Message, detail.Error.Code, detail.Details.Message} {
+		msg = strings.ToLower(strings.ReplaceAll(msg, "_", " "))
+		for _, phrase := range []string{
+			"conversation not found", "conversation does not exist", "conversation deleted", "conversation has been deleted",
+			"conversation expired", "invalid conversation", "conversation invalid", "invalid cursor", "cursor expired", "cursor invalid", "stale cursor",
+			"会话不存在", "会话已删除", "会话已过期", "会话失效", "对话不存在", "对话已删除", "游标失效",
+		} {
+			if strings.Contains(msg, phrase) {
+				return true
+			}
+		}
+	}
+	return false
 }

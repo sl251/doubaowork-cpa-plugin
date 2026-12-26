@@ -592,12 +592,13 @@ func classifyUpstream(status int, headers http.Header, body []byte) *upstreamFai
 
 func classifyUpstreamBody(fallbackStatus int, body []byte) *upstreamFailure {
 	var parsed struct {
-		Code      int    `json:"code"`
-		ErrorCode int    `json:"error_code"`
-		Message   string `json:"message"`
-		Msg       string `json:"msg"`
-		ErrorMsg  string `json:"error_msg"`
-		Error     *struct {
+		Code       int    `json:"code"`
+		StatusCode int    `json:"status_code"`
+		ErrorCode  int    `json:"error_code"`
+		Message    string `json:"message"`
+		Msg        string `json:"msg"`
+		ErrorMsg   string `json:"error_msg"`
+		Error      *struct {
 			Code    int    `json:"code"`
 			Message string `json:"message"`
 		} `json:"error"`
@@ -614,6 +615,9 @@ func classifyUpstreamBody(fallbackStatus int, body []byte) *upstreamFailure {
 	code := parsed.Code
 	if code == 0 {
 		code = parsed.ErrorCode
+	}
+	if code == 0 {
+		code = parsed.StatusCode
 	}
 	if code == 0 && parsed.Error != nil {
 		code = parsed.Error.Code
