@@ -137,6 +137,9 @@ func (p *doubaoEvents) observePosition(m messagePosition) bool {
 		return false
 	}
 	if p.turn == nil || p.turn.slot == nil {
+		if m.Section != "" && p.cursor.section != "" && m.Section != p.cursor.section {
+			p.keepConversation = true
+		}
 		if m.Section != "" && p.cursor.section == "" {
 			p.cursor.section = m.Section
 		}
@@ -661,6 +664,7 @@ func classifyUpstreamBody(fallbackStatus int, body []byte) *upstreamFailure {
 		return &upstreamFailure{
 			Code:             "rate_limited",
 			Message:          "Doubao Work rate limited: " + msg,
+			GenericRateLimit: code == 0,
 			Status:           http.StatusTooManyRequests,
 			Retryable:        true,
 			RetryAfter:       30,

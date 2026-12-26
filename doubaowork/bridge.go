@@ -42,7 +42,9 @@ func validateTurns(msgs []normalizedMessage, tools []chatToolDef, choice any, na
 			return errors.New("missing tool result before next message")
 		}
 		for _, call := range m.ToolCalls {
-			if m.Role != "assistant" || !functionCallID.MatchString(call.ID) || seen[call.ID] || !functionName.MatchString(call.Function.Name) || !validArguments(call.Function.Arguments) {
+			// Completed calls are replayed verbatim. Only require object syntax
+			// here; max_prompt_kib bounds the serialized history as a whole.
+			if m.Role != "assistant" || !functionCallID.MatchString(call.ID) || seen[call.ID] || !functionName.MatchString(call.Function.Name) || !objectJSON(call.Function.Arguments) {
 				return errors.New("invalid assistant tool history")
 			}
 			seen[call.ID] = true

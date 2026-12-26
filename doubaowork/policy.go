@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
@@ -257,6 +258,17 @@ func observeCleanup(uid, result string) {
 	accountsRuntime.byKey[key] = o
 }
 
+// A bare 429 on a model endpoint is not evidence of exhausted account credit.
+// Keep auth, catalog and quota endpoint guards account-wide.
+func observeChatFailure(uid string, f *upstreamFailure) {
+	if f.GenericRateLimit {
+		f.Code = pluginabi.ErrorCodeTransientRateLimit
+		f.CredentialScoped = false
+		return
+	}
+	observeError(uid, f.Status)
+}
+
 func observeError(uid string, status int) {
 	key := accountKey(uid)
 	accountsRuntime.Lock()
@@ -338,8 +350,8 @@ func guardSession(c credential) error {
 	if o.Status == "verification_required" {
 		return pluginabiError("verification_required", "manual verification and re-authorization required", 403)
 	}
-	if nowFunc().Before(o.Cooldown) {
-		return decisionError(&upstreamFailure{Code: "rate_limited", Status: 429, Message: "Doubao Work temporary cooldown", CredentialScoped: true, RetryAfter: 30})
+	if left := o.Cooldown.Sub(nowFunc()); left > 0 {
+		return decisionError(&upstreamFailure{Code: "rate_limited", Status: 429, Message: "Doubao Work temporary cooldown", CredentialScoped: true, RetryAfter: int((left + time.Second - 1) / time.Second)})
 	}
 	return nil
 }

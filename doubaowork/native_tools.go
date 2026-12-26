@@ -31,14 +31,17 @@ const (
 	asyncChunkStreamPath   = "/chat/async/chunk_stream"
 	deleteConvPath         = "/im/conversation/batch_del_user_conv"
 
-	maxNativeCallsPerTurn      = 64
-	maxBuiltinToolRejections   = 6
-	maxInvalidToolCorrections  = 4
-	maxNativeHistoryEntries    = 2048
-	nativeHistoryTTL           = 6 * time.Hour
-	nativeRetiredCallTTL       = 15 * time.Minute
-	sideChannelHeaderWait      = 3 * time.Second
-	maxNativeToolResultBytes   = 256 * 1024
+	maxNativeCallsPerTurn     = 64
+	maxBuiltinToolRejections  = 6
+	maxInvalidToolCorrections = 4
+	maxNativeHistoryEntries   = 2048
+	maxNativeRetiredCalls     = 8192
+	maxNativePausedCalls      = 64
+	maxBridgeAccounts         = 2048
+	nativeHistoryTTL          = 6 * time.Hour
+	nativeRetiredCallTTL      = 15 * time.Minute
+	sideChannelHeaderWait     = 3 * time.Second
+	maxNativeToolResultBytes  = 256 * 1024
 )
 
 var errNativeSessionNotFound = errors.New("native tool session not found")
@@ -150,6 +153,16 @@ var bridgeCache = struct {
 	byUID map[string]string
 }{byUID: map[string]string{}}
 
+func cacheBridgeLocked(uid, id string) {
+	if len(bridgeCache.byUID) >= maxBridgeAccounts && bridgeCache.byUID[uid] == "" {
+		for k := range bridgeCache.byUID {
+			delete(bridgeCache.byUID, k)
+			break
+		}
+	}
+	bridgeCache.byUID[uid] = id
+}
+
 func ensureBridgeConnector(sender httpSender, c credential) (string, error) {
 	cfg := getConfig()
 	if cfg.BridgeConnectorID != "" {
@@ -243,7 +256,7 @@ func ensureBridgeConnector(sender httpSender, c credential) (string, error) {
 			}
 		}
 		bridgeCache.Lock()
-		bridgeCache.byUID[c.UID] = matchedID
+		cacheBridgeLocked(c.UID, matchedID)
 		bridgeCache.Unlock()
 		return matchedID, nil
 	}
@@ -280,7 +293,7 @@ func ensureBridgeConnector(sender httpSender, c credential) (string, error) {
 		return "", pluginabi.NewError("upstream_invalid_response", "Doubao Work did not return a connector_id", http.StatusBadGateway)
 	}
 	bridgeCache.Lock()
-	bridgeCache.byUID[c.UID] = id
+	cacheBridgeLocked(c.UID, id)
 	bridgeCache.Unlock()
 	return id, nil
 }
@@ -300,17 +313,13 @@ func isTruthyEnabled(v any) bool {
 	}
 }
 
-type nativeCursorEntry struct {
-	cursor  workCursor
-	expires time.Time
-}
-
 var nativeSessions = struct {
 	sync.Mutex
 	all          map[*liveToolSession]struct{}
 	byCallID     map[string]*liveToolSession
 	retiredCalls map[string]time.Time
 	history      map[[32]byte]nativeCursorEntry
+	pending      []nativeCleanup
 	cleanupWG    sync.WaitGroup
 }{
 	all:          map[*liveToolSession]struct{}{},
@@ -327,6 +336,7 @@ func resetNativeSessions() {
 	nativeSessions.Lock()
 	clear(nativeSessions.retiredCalls)
 	clear(nativeSessions.history)
+	nativeSessions.pending = nil
 	nativeSessions.Unlock()
 }
 
@@ -347,7 +357,7 @@ func reapNativeSessions(now time.Time) {
 	var expired []*liveToolSession
 	nativeSessions.Lock()
 	for s := range nativeSessions.all {
-		if s.isExpired(now) {
+		if s.markExpired(now) {
 			expired = append(expired, s)
 		}
 	}
@@ -356,11 +366,7 @@ func reapNativeSessions(now time.Time) {
 			delete(nativeSessions.retiredCalls, id)
 		}
 	}
-	for key, entry := range nativeSessions.history {
-		if !now.Before(entry.expires) {
-			delete(nativeSessions.history, key)
-		}
-	}
+	expireHistoryLocked(now)
 	nativeSessions.Unlock()
 	for _, s := range expired {
 		s.close()
@@ -382,41 +388,6 @@ func splitNativeMessages(msgs []normalizedMessage) (system []string, nonSystem [
 
 func nativeHistoryKey(uid, modelKey string, sysDigest [32]byte, nonSystem []normalizedMessage) [32]byte {
 	return fingerprint([]any{"native-hist-v1", accountKey(uid), modelKey, hex.EncodeToString(sysDigest[:]), nonSystem})
-}
-
-func lookupNativeCursor(key [32]byte, now time.Time) (workCursor, bool) {
-	nativeSessions.Lock()
-	defer nativeSessions.Unlock()
-	entry, ok := nativeSessions.history[key]
-	if !ok || !now.Before(entry.expires) || entry.cursor.id == "" || entry.cursor.section == "" || entry.cursor.index == 0 {
-		if ok && !now.Before(entry.expires) {
-			delete(nativeSessions.history, key)
-		}
-		return workCursor{}, false
-	}
-	return entry.cursor, true
-}
-
-func saveNativeCursor(key [32]byte, cursor workCursor, now time.Time) {
-	if cursor.id == "" || cursor.section == "" || cursor.index == 0 {
-		return
-	}
-	nativeSessions.Lock()
-	defer nativeSessions.Unlock()
-	if len(nativeSessions.history) >= maxNativeHistoryEntries {
-		for k, v := range nativeSessions.history {
-			if !now.Before(v.expires) || len(nativeSessions.history) >= maxNativeHistoryEntries {
-				delete(nativeSessions.history, k)
-				if len(nativeSessions.history) < maxNativeHistoryEntries {
-					break
-				}
-			}
-		}
-	}
-	nativeSessions.history[key] = nativeCursorEntry{
-		cursor:  cursor,
-		expires: now.Add(nativeHistoryTTL),
-	}
 }
 
 func formatPriorTranscript(msgs []normalizedMessage) string {
@@ -516,17 +487,19 @@ func buildAgentsMD(chat parsedChatRequest, toolNames []string, systemMsgs []stri
 }
 
 type nativeBuildResult struct {
-	body         []byte
-	localConvID  string
-	localMsgID   string
-	sandboxID    string
-	connectorID  string
-	useTools     bool
-	autoDelete   bool
-	declared     map[string]chatToolDef
-	priorCursor  workCursor
-	sysDigest    [32]byte
-	nonSystem    []normalizedMessage
+	body        []byte
+	localConvID string
+	localMsgID  string
+	sandboxID   string
+	connectorID string
+	useTools    bool
+	autoDelete  bool
+	declared    map[string]chatToolDef
+	priorCursor workCursor
+	cleanup     nativeCleanup
+	reuse       bool
+	sysDigest   [32]byte
+	nonSystem   []normalizedMessage
 }
 
 func shouldAutoDeleteNative(chat parsedChatRequest) bool {
@@ -539,13 +512,17 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 	if len(nonSystem) == 0 {
 		return nativeBuildResult{}, errors.New("at least one user or tool message is required")
 	}
-	sysDigest := fingerprint(systemMsgs)
+	sysDigest := fingerprint([]any{chat.NativeScope, systemMsgs})
 
 	mcpTools, declared := buildNativeMCPTools(chat)
 	useTools := len(mcpTools) > 0 && connectorID != ""
 	autoDelete := shouldAutoDeleteNative(chat)
 
-	var priorCursor workCursor
+	reuse := !autoDelete
+	if getConfig().NativeCursorReuse {
+		reuse = chat.ExplicitSession && (!autoDelete || !chat.NoStore)
+	}
+	var prior nativeCursorEntry
 	var promptText string
 	var priorTranscript string
 
@@ -553,13 +530,14 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 	if nonSystem[lastIdx].Role == "user" {
 		promptText = nonSystem[lastIdx].Content
 		if lastIdx > 0 {
-			prefixKey := nativeHistoryKey(c.UID, m.Key, sysDigest, nonSystem[:lastIdx])
-			if !autoDelete {
-				if cur, ok := lookupNativeCursor(prefixKey, now); ok {
-					priorCursor = cur
+			if reuse {
+				prefixKey := nativeHistoryKey(c.UID, m.Key, sysDigest, nonSystem[:lastIdx])
+				prior = takeNativeCursor(prefixKey, now)
+				if chat.StoreTrue {
+					prior.cleanup = nativeCleanup{}
 				}
 			}
-			if priorCursor.id == "" {
+			if prior.cursor.id == "" {
 				priorTranscript = formatPriorTranscript(nonSystem[:lastIdx])
 			}
 		}
@@ -583,6 +561,7 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 	localMsgID := newUUID()
 	sandboxID := ""
 	localConvID := ""
+	priorCursor := prior.cursor
 	creating := priorCursor.id == ""
 	if creating {
 		localConvID = fmt.Sprintf("local_%d_%s", nowMs, newUUID())
@@ -740,10 +719,10 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 	}
 
 	ext := map[string]string{
-		"general_task_param":           string(generalTaskBytes),
-		"use_deep_think":               strconv.Itoa(m.ItemID),
-		"agent_mode":                   strconv.Itoa(defaultAgentMd),
-		"is_finish":                    "1",
+		"general_task_param":            string(generalTaskBytes),
+		"use_deep_think":                strconv.Itoa(m.ItemID),
+		"agent_mode":                    strconv.Itoa(defaultAgentMd),
+		"is_finish":                     "1",
 		"commerce_credit_config_enable": "0",
 	}
 	if creating {
@@ -782,6 +761,8 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 		autoDelete:  autoDelete,
 		declared:    declared,
 		priorCursor: priorCursor,
+		cleanup:     prior.cleanup,
+		reuse:       reuse,
 		sysDigest:   sysDigest,
 		nonSystem:   nonSystem,
 	}, nil
@@ -794,22 +775,26 @@ type nativePendingCall struct {
 }
 
 type liveToolSession struct {
-	mu             sync.Mutex
-	uid            string
-	modelKey       string
-	sandboxID      string
-	connectorID    string
-	autoDelete     bool
-	createdNew     bool
-	localConvID    string
-	cred           credential
-	declaredTools  map[string]chatToolDef
-	namedTool      string
-	required       bool
-	sysDigest      [32]byte
-	timeout        time.Duration
-	lastActivity   time.Time
-	pauseTimer     *time.Timer
+	mu            sync.Mutex
+	uid           string
+	modelKey      string
+	sandboxID     string
+	connectorID   string
+	autoDelete    bool
+	createdNew    bool
+	reuse         bool
+	prior         workCursor
+	cleanup       nativeCleanup
+	scope         [32]byte
+	localConvID   string
+	cred          credential
+	declaredTools map[string]chatToolDef
+	namedTool     string
+	required      bool
+	sysDigest     [32]byte
+	timeout       time.Duration
+	lastActivity  time.Time
+	pauseTimer    *time.Timer
 
 	sideStreamID string
 	compStreamID string
@@ -819,6 +804,7 @@ type liveToolSession struct {
 	closed       chan struct{}
 	closeOnce    sync.Once
 
+	expiring       bool
 	waitingForDSH  bool
 	activeCallID   string
 	nativeCallID   string
@@ -837,6 +823,10 @@ func newLiveToolSession(c credential, modelKey string, build nativeBuildResult, 
 		sandboxID:     build.sandboxID,
 		connectorID:   build.connectorID,
 		autoDelete:    build.autoDelete,
+		reuse:         build.reuse,
+		prior:         build.priorCursor,
+		cleanup:       build.cleanup,
+		scope:         chat.NativeScope,
 		createdNew:    build.localConvID != "" && build.priorCursor.id == "",
 		localConvID:   build.localConvID,
 		cred:          c,
@@ -856,14 +846,20 @@ func newLiveToolSession(c credential, modelKey string, build nativeBuildResult, 
 
 func (s *liveToolSession) touch() {
 	s.mu.Lock()
-	s.lastActivity = nowFunc()
+	if !s.waitingForDSH {
+		s.lastActivity = nowFunc()
+	}
 	s.mu.Unlock()
 }
 
-func (s *liveToolSession) isExpired(now time.Time) bool {
+func (s *liveToolSession) markExpired(now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return now.Sub(s.lastActivity) > s.timeout
+	if now.Sub(s.lastActivity) < s.timeout {
+		return false
+	}
+	s.expiring = true
+	return true
 }
 
 func (s *liveToolSession) setSideStream(id string) bool {
@@ -897,6 +893,7 @@ func (s *liveToolSession) close() {
 		compID := s.compStreamID
 		activeCall := s.activeCallID
 		autoDelete := s.autoDelete
+		cleanup := s.cleanup
 		createdNew := s.createdNew
 		localConvID := s.localConvID
 		convID := s.parser.cursor.id
@@ -916,6 +913,9 @@ func (s *liveToolSession) close() {
 
 		nativeSessions.Lock()
 		delete(nativeSessions.all, s)
+		if autoDelete && !keepConv && (convID == "" || convID == cleanup.id) {
+			queueCleanupLocked(cleanup)
+		}
 		if activeCall != "" && nativeSessions.byCallID[activeCall] == s {
 			delete(nativeSessions.byCallID, activeCall)
 		}
@@ -1113,7 +1113,7 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 		raw, _ := readWholeStream(resp.StreamID)
 		s.close()
 		f := classifyUpstream(resp.StatusCode, resp.Headers, raw)
-		observeError(s.uid, f.Status)
+		observeChatFailure(s.uid, f)
 		return decisionError(f)
 	}
 	if !s.setCompStream(resp.StreamID) {
@@ -1355,7 +1355,7 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	}
 
 	s.mu.Lock()
-	if s.seenNativeIDs[tc.ID] {
+	if s.seenNativeIDs[tc.ID] || len(s.seenNativeIDs) >= 256 {
 		s.mu.Unlock()
 		return
 	}
@@ -1410,16 +1410,38 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 		return
 	}
 
-	// Guard serial execution and call count cap.
+	// Publish the pause atomically with its lookup key. Match the lock order
+	// used by resume and the reaper. Do all uploads after unlocking.
+	nativeSessions.Lock()
 	s.mu.Lock()
+	select {
+	case <-s.closed:
+		s.mu.Unlock()
+		nativeSessions.Unlock()
+		return
+	default:
+	}
+	if s.expiring {
+		s.mu.Unlock()
+		nativeSessions.Unlock()
+		return
+	}
 	if s.waitingForDSH {
 		s.mu.Unlock()
+		nativeSessions.Unlock()
 		_ = uploadNativeConnectorResult(backgroundSender{}, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true)
 		return
 	}
 	if s.callCount >= maxNativeCallsPerTurn {
 		s.mu.Unlock()
+		nativeSessions.Unlock()
 		_ = uploadNativeConnectorResult(backgroundSender{}, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true)
+		return
+	}
+	if len(nativeSessions.byCallID) >= maxNativePausedCalls {
+		s.mu.Unlock()
+		nativeSessions.Unlock()
+		s.pushCompEvent(doubaoEvent{Err: &upstreamFailure{Code: pluginabi.ErrorCodeRequestScoped, Status: 503, Message: "paused tool session capacity reached", RetryAfter: 2}})
 		return
 	}
 	callID := newOpenAICallID()
@@ -1429,10 +1451,8 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	s.nativeCallID = tc.ID
 	s.nativeInput = rawInputStr
 	s.lastActivity = nowFunc()
-	s.mu.Unlock()
-
-	nativeSessions.Lock()
 	nativeSessions.byCallID[callID] = s
+	s.mu.Unlock()
 	nativeSessions.Unlock()
 
 	call := chatToolCall{ID: callID, Type: "function"}
@@ -1477,9 +1497,13 @@ func (s *liveToolSession) armPauseTimer() {
 		s.pauseTimer.Stop()
 	}
 	s.lastActivity = nowFunc()
+	callID := s.activeCallID
 	s.pauseTimer = time.AfterFunc(s.timeout, func() {
 		s.mu.Lock()
-		stillWaiting := s.waitingForDSH && nowFunc().Sub(s.lastActivity) >= s.timeout
+		stillWaiting := s.waitingForDSH && s.activeCallID == callID
+		if stillWaiting {
+			s.expiring = true
+		}
 		s.mu.Unlock()
 		if stillWaiting {
 			s.close()
@@ -1689,7 +1713,7 @@ func uploadWithTransientRetry(sender httpSender, c credential, body map[string]a
 	return err
 }
 
-func resumeNativeSession(sender httpSender, c credential, callID, resultText string, isError bool) (*liveToolSession, error) {
+func resumeNativeSession(sender httpSender, c credential, callID, resultText string, isError bool, chat parsedChatRequest, modelKey string) (*liveToolSession, error) {
 	now := nowFunc()
 	nativeSessions.Lock()
 	if exp, retired := nativeSessions.retiredCalls[callID]; retired && now.Before(exp) {
@@ -1701,15 +1725,22 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 		nativeSessions.Unlock()
 		return nil, errNativeSessionNotFound
 	}
-	if s.uid != c.UID {
+	if s.uid != c.UID || s.scope != chat.NativeScope || s.modelKey != modelKey {
 		nativeSessions.Unlock()
-		return nil, pluginabi.NewError("tool_call_mismatch", "tool_call_id belongs to a different account", http.StatusConflict)
+		return nil, errNativeSessionNotFound
 	}
 	s.mu.Lock()
-	if !s.waitingForDSH || s.activeCallID != callID {
+	if s.expiring || !s.waitingForDSH || s.activeCallID != callID {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		return nil, pluginabi.NewError("tool_call_mismatch", "tool turn is no longer waiting for this tool_call_id", http.StatusConflict)
+		return nil, errNativeSessionNotFound
+	}
+	if chat.NoStore && s.autoDelete {
+		s.reuse = false
+	}
+	if chat.StoreTrue {
+		s.autoDelete = false
+		s.cleanup = nativeCleanup{}
 	}
 	nativeID := s.nativeCallID
 	nativeInput := s.nativeInput
@@ -1724,6 +1755,15 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 	s.mu.Unlock()
 
 	delete(nativeSessions.byCallID, callID)
+	if len(nativeSessions.retiredCalls) >= maxNativeRetiredCalls {
+		var oldest string
+		for id, exp := range nativeSessions.retiredCalls {
+			if oldest == "" || exp.Before(nativeSessions.retiredCalls[oldest]) {
+				oldest = id
+			}
+		}
+		delete(nativeSessions.retiredCalls, oldest)
+	}
 	nativeSessions.retiredCalls[callID] = now.Add(nativeRetiredCallTTL)
 	nativeSessions.Unlock()
 
@@ -1740,7 +1780,7 @@ type nativePlan struct {
 	ModelName   string
 	EffortLevel int
 	Credential  credential
-	Images      []vision.UploadedImage
+	Payload     []byte
 	ToolStatus  string
 }
 
@@ -1767,12 +1807,10 @@ func prepareNativeRequest(req pluginapi.ExecutorRequest, sender httpSender) (nat
 	if err != nil {
 		return plan, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
-	m, ok := findModel(sender, c, modelName)
-	if !ok {
-		if err := guardQuota(c); err != nil {
-			return plan, err
-		}
-		return plan, pluginabi.NewError("unknown_model", "model unavailable for this account", http.StatusBadRequest)
+	chat.NativeScope, chat.ExplicitSession = nativeScope(req, chat)
+	m, err := findModel(sender, c, modelName)
+	if err != nil {
+		return plan, err
 	}
 	if chat.HasImageInput && !m.Vision {
 		return plan, pluginabi.NewError("unsupported_multimodal_content", "selected Doubao Work model does not support image inputs", http.StatusBadRequest)
@@ -1785,34 +1823,27 @@ func prepareNativeRequest(req pluginapi.ExecutorRequest, sender httpSender) (nat
 	if err != nil {
 		return plan, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
-	var images []vision.UploadedImage
-	if chat.HasImageInput {
-		images, err = prepareImages(req.Payload, c, sender)
-		if err != nil {
-			return plan, err
-		}
-	}
 	return nativePlan{
 		Chat:        chat,
 		Model:       m,
 		ModelName:   modelName,
 		EffortLevel: level,
 		Credential:  c,
-		Images:      images,
+		Payload:     req.Payload,
 		ToolStatus:  strings.TrimSpace(req.Headers.Get("X-Doubao-Tool-Status")),
 	}, nil
 }
 
 func (p nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, []normalizedMessage, [32]byte, error) {
-	systemMsgs, nonSystem := splitNativeMessages(p.Chat.Messages)
-	sysDigest := fingerprint(systemMsgs)
-
-	// 1. If the request ends with a single role=tool result, try resuming the live paused session!
+	var sysDigest [32]byte
+	// Only a single tool result can resume a paused stream.
 	if p.Chat.Current == len(p.Chat.Messages)-1 && p.Chat.Messages[p.Chat.Current].Role == "tool" {
 		toolMsg := p.Chat.Messages[p.Chat.Current]
 		isErr := strings.EqualFold(p.ToolStatus, "error")
-		s, err := resumeNativeSession(sender, p.Credential, toolMsg.ToolCallID, toolMsg.Content, isErr)
+		s, err := resumeNativeSession(sender, p.Credential, toolMsg.ToolCallID, toolMsg.Content, isErr, p.Chat, p.Model.Key)
 		if err == nil {
+			systemMsgs, nonSystem := splitNativeMessages(p.Chat.Messages)
+			sysDigest = fingerprint([]any{p.Chat.NativeScope, systemMsgs})
 			return s, nonSystem, sysDigest, nil
 		}
 		if !errors.Is(err, errNativeSessionNotFound) {
@@ -1831,7 +1862,15 @@ func (p nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, []
 		}
 	}
 
-	build, err := buildNativeAgentRequest(p.Credential, p.Chat, p.Model, p.EffortLevel, connectorID, p.Images, nowFunc())
+	var images []vision.UploadedImage
+	if p.Chat.HasImageInput {
+		var err error
+		images, err = prepareImages(p.Payload, p.Credential, sender)
+		if err != nil {
+			return nil, nil, sysDigest, err
+		}
+	}
+	build, err := buildNativeAgentRequest(p.Credential, p.Chat, p.Model, p.EffortLevel, connectorID, images, nowFunc())
 	if err != nil {
 		return nil, nil, sysDigest, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
@@ -1847,18 +1886,50 @@ func (p nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, []
 	return s, build.nonSystem, build.sysDigest, nil
 }
 
-func (p nativePlan) commitHistory(s *liveToolSession, nonSystem []normalizedMessage, sysDigest [32]byte, answer string) {
+func (s *liveToolSession) commitHistory(nonSystem []normalizedMessage, sysDigest [32]byte, answer string) {
 	s.mu.Lock()
-	cursor := s.parser.cursor
+	reuse := s.reuse
 	s.mu.Unlock()
-	if cursor.id == "" || cursor.section == "" || cursor.index == 0 {
+	if !reuse || sysDigest != s.sysDigest {
 		return
 	}
-	full := make([]normalizedMessage, len(nonSystem)+1)
-	copy(full, nonSystem)
-	full[len(nonSystem)] = normalizedMessage{Role: "assistant", Content: answer}
-	key := nativeHistoryKey(p.Credential.UID, p.Model.Key, sysDigest, full)
-	saveNativeCursor(key, cursor, nowFunc())
+	full := append(nonSystem, normalizedMessage{Role: "assistant", Content: answer})
+	key := nativeHistoryKey(s.uid, s.modelKey, sysDigest, full)
+	if entry, ok := s.detachCursor(); ok {
+		saveNativeCursor(key, entry, nowFunc())
+	}
+}
+
+func (s *liveToolSession) detachCursor() (nativeCursorEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.closed:
+		return nativeCursorEntry{}, false
+	default:
+	}
+	cursor := s.parser.cursor
+	if !s.parser.finished || !s.parser.acknowledged || s.parser.keepConversation || positiveID(cursor.id) == 0 || positiveID(cursor.section) == 0 || cursor.index <= s.prior.index {
+		return nativeCursorEntry{}, false
+	}
+	if s.createdNew {
+		if s.parser.ackLocalID != "" && s.parser.ackLocalID != s.localConvID {
+			return nativeCursorEntry{}, false
+		}
+		if s.autoDelete {
+			if s.parser.ackLocalID != s.localConvID {
+				return nativeCursorEntry{}, false
+			}
+			s.cleanup = nativeCleanup{s.uid, cursor.id, s.localConvID}
+		}
+	} else if cursor.id != s.prior.id || cursor.section != s.prior.section {
+		s.cleanup = nativeCleanup{}
+		return nativeCursorEntry{}, false
+	}
+	entry := nativeCursorEntry{cursor: cursor, cleanup: s.cleanup}
+	s.autoDelete = false
+	s.cleanup = nativeCleanup{}
+	return entry, true
 }
 
 func executeNative(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.ExecutorResponse, error) {
@@ -1866,7 +1937,10 @@ func executeNative(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
 	}
-	release := acquire(plan.Credential.UID)
+	release, err := acquire(plan.Credential.UID, sender)
+	if err != nil {
+		return pluginapi.ExecutorResponse{}, err
+	}
 	defer release()
 	if err := guardQuota(plan.Credential); err != nil {
 		return pluginapi.ExecutorResponse{}, err
@@ -1890,15 +1964,9 @@ func executeNative(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.
 	var calls []chatToolCall
 	if toolCall != nil {
 		calls = []chatToolCall{*toolCall}
-	} else {
-		if strings.TrimSpace(content.String()) == "" {
-			s.close()
-			return pluginapi.ExecutorResponse{}, pluginabi.NewError("empty_stream", "Doubao Work returned no reply content", http.StatusBadGateway)
-		}
-		if !s.autoDelete {
-			plan.commitHistory(s, nonSystem, sysDigest, content.String())
-		}
+	} else if strings.TrimSpace(content.String()) == "" {
 		s.close()
+		return pluginapi.ExecutorResponse{}, pluginabi.NewError("empty_stream", "Doubao Work returned no reply content", http.StatusBadGateway)
 	}
 
 	chatForDecode := plan.Chat
@@ -1911,10 +1979,12 @@ func executeNative(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.
 	}
 	payload, failure := buildCompletionResponse(plan.ModelName, chatForDecode, content.String(), reasoning.String(), calls)
 	if failure != nil {
-		if toolCall == nil {
-			s.close()
-		}
+		s.close()
 		return pluginapi.ExecutorResponse{}, decisionError(failure)
+	}
+	if toolCall == nil {
+		s.commitHistory(nonSystem, sysDigest, content.String())
+		s.close()
 	}
 	return pluginapi.ExecutorResponse{
 		Payload: payload,
@@ -1930,7 +2000,10 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 	if err != nil {
 		return nil, err
 	}
-	release := acquire(plan.Credential.UID)
+	release, err := acquire(plan.Credential.UID, sender)
+	if err != nil {
+		return nil, err
+	}
 	if err := guardQuota(plan.Credential); err != nil {
 		release()
 		return nil, err
@@ -1945,9 +2018,7 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 	nativeSessions.cleanupWG.Add(1)
 	go func() {
 		defer nativeSessions.cleanupWG.Done()
-		var releaseOnce sync.Once
-		doneRelease := func() { releaseOnce.Do(release) }
-		defer doneRelease()
+		defer release()
 
 		writer := newStreamAnswer(plan.ModelName, plan.Chat)
 		emit := func(frames [][]byte) error {
@@ -1964,7 +2035,7 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 		})
 		if runErr != nil {
 			closeStreamErrHook(streamID, runErr.Error(), runErr)
-			doneRelease()
+			release()
 			s.close()
 			return
 		}
@@ -1982,21 +2053,21 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 		frames, failure := writer.finishFrames()
 		if failure != nil {
 			closeStreamErrHook(streamID, failure.Message, decisionError(failure))
-			doneRelease()
+			release()
 			s.close()
 			return
-		}
-		if toolCall == nil && !s.autoDelete {
-			plan.commitHistory(s, nonSystem, sysDigest, writer.totalOut.String())
 		}
 		if err := emit(frames); err != nil {
 			closeStreamHook(streamID, err.Error())
-			doneRelease()
+			release()
 			s.close()
 			return
 		}
+		if toolCall == nil {
+			s.commitHistory(nonSystem, sysDigest, writer.totalOut.String())
+		}
 		closeStreamHook(streamID, "")
-		doneRelease()
+		release()
 		if toolCall == nil {
 			s.close()
 		}

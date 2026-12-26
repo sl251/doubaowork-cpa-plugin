@@ -44,6 +44,8 @@ type responseFormatSpec struct {
 }
 
 type parsedChatRequest struct {
+	NativeScope         [32]byte
+	ExplicitSession     bool
 	Messages            []normalizedMessage
 	Current             int // first new query; parallel tool results form a single batch
 	SessionID           string

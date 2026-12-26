@@ -55,6 +55,7 @@ type upstreamFailure struct {
 	Status           int
 	RetryAfter       int
 	CredentialScoped bool
+	GenericRateLimit bool
 	Retryable        bool
 	CaptchaChallenge bool
 }

@@ -43,9 +43,12 @@ func (chat parsedChatRequest) checkCalls(calls []chatToolCall) *upstreamFailure 
 	return nil
 }
 
+// Allow large file writes while bounding the decoder work per new call.
+const maxToolArgumentBytes = 512 << 10
+
 // Check duplicate keys without re-encoding arguments or rounding large numbers.
 func validArguments(s string) bool {
-	if len(s) > 32<<10 || !objectJSON(s) {
+	if len(s) > maxToolArgumentBytes || !objectJSON(s) {
 		return false
 	}
 	d := json.NewDecoder(strings.NewReader(s))

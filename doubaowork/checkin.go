@@ -521,6 +521,7 @@ func startWorker() {
 			case now := <-ticker.C:
 				expireConversations(now)
 				reapNativeSessions(now)
+				drainNativeCleanup(control{hostRPC, cleanupSender{hostRPC, stop}}, stop)
 				runDue(hostControl(""), now, stop)
 			}
 		}

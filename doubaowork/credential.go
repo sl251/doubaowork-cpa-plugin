@@ -55,7 +55,53 @@ type credential struct {
 	TTWid          string         `json:"ttwid,omitempty"`
 	Cookies        []cookieRecord `json:"cookies"`
 	SessionExpires int64          `json:"session_expires,omitempty"`
-	UpdatedAt      int64          `json:"updated_at,omitempty"`
+	UpdatedAt      credentialTime `json:"updated_at,omitempty"`
+}
+
+// CPA's auth watcher decodes updated_at as time.Time. Keep accepting old Unix seconds.
+type credentialTime int64
+
+func (v credentialTime) MarshalJSON() ([]byte, error) {
+	return time.Unix(int64(v), 0).UTC().MarshalJSON()
+}
+
+func (v *credentialTime) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		var t time.Time
+		if err := t.UnmarshalJSON(b); err != nil {
+			return err
+		}
+		*v = credentialTime(t.Unix())
+		return nil
+	}
+	var sec int64
+	if err := json.Unmarshal(b, &sec); err != nil {
+		return err
+	}
+	if year := time.Unix(sec, 0).UTC().Year(); year < 0 || year > 9999 {
+		return errors.New("invalid credential timestamp")
+	}
+	*v = credentialTime(sec)
+	return nil
+}
+
+// Normalize legacy timestamps on parse and metadata-only saves without dropping unknown fields.
+func normalizeCredentialTime(raw []byte) []byte {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return raw
+	}
+	b := obj["updated_at"]
+	if len(b) == 0 || b[0] == '"' || string(b) == "null" {
+		return raw
+	}
+	var t credentialTime
+	if json.Unmarshal(b, &t) != nil {
+		return raw
+	}
+	obj["updated_at"], _ = t.MarshalJSON()
+	out, _ := json.Marshal(obj)
+	return out
 }
 
 func readCredential(b []byte) (credential, error) {

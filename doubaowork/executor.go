@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -14,8 +15,8 @@ import (
 const chatCompletionPath = "/chat/completion"
 
 type credentialGate struct {
-	cond   *sync.Cond
-	active int
+	changed         chan struct{}
+	active, waiting int
 }
 
 var (
@@ -23,24 +24,76 @@ var (
 	gates  = map[string]*credentialGate{}
 )
 
-func acquire(id string) func() {
+func acquire(id string, sender httpSender) (func(), error) {
+	var canceled func() bool
+	if host, ok := sender.(cpaSender); ok && host.callbackID != "" {
+		canceled = func() bool {
+			var out pluginapi.HostContextDoneResponse
+			err := hostRPC(pluginabi.MethodHostContextDone, pluginapi.HostContextDoneRequest{HostCallbackID: host.callbackID}, &out)
+			return err != nil || out.Done
+		}
+	}
+	return acquireSlot(id, time.Duration(getConfig().QueueTimeoutSec)*time.Second, canceled)
+}
+
+// Waiters hold a reference while probing the host outside gateMu. A release
+// closes the current generation's channel so no waiter can miss a wake-up.
+func acquireSlot(id string, timeout time.Duration, canceled func() bool) (func(), error) {
+	deadline := time.Now().Add(timeout)
 	gateMu.Lock()
 	g := gates[id]
 	if g == nil {
-		g = &credentialGate{cond: sync.NewCond(&gateMu)}
+		g = &credentialGate{changed: make(chan struct{})}
 		gates[id] = g
 	}
-	for g.active >= getConfig().MaxConcurrency {
-		g.cond.Wait()
+	g.waiting++
+	prune := func() {
+		if g.active == 0 && g.waiting == 0 {
+			delete(gates, id)
+		}
 	}
+	for {
+		gateMu.Unlock()
+		done := canceled != nil && canceled()
+		gateMu.Lock()
+		left := time.Until(deadline)
+		if done || left <= 0 {
+			g.waiting--
+			prune()
+			gateMu.Unlock()
+			if done {
+				return nil, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "request canceled before admission", 499)
+			}
+			e := pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "queue_timeout: account chat slot unavailable", http.StatusServiceUnavailable)
+			e.RetryAfterSeconds = 2
+			return nil, e
+		}
+		if g.active < getConfig().MaxConcurrency {
+			break
+		}
+		changed := g.changed
+		gateMu.Unlock()
+		timer := time.NewTimer(min(left, 250*time.Millisecond))
+		select {
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
+		}
+		gateMu.Lock()
+	}
+	g.waiting--
 	g.active++
 	gateMu.Unlock()
-	return func() {
+	return sync.OnceFunc(func() {
 		gateMu.Lock()
+		defer gateMu.Unlock()
 		g.active--
-		g.cond.Broadcast()
-		gateMu.Unlock()
-	}
+		if g.waiting > 0 {
+			close(g.changed)
+			g.changed = make(chan struct{})
+		}
+		prune()
+	}), nil
 }
 
 type requestPlan struct {
@@ -80,12 +133,9 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	if err := validateWorkContext(req, chat); err != nil {
 		return plan, err
 	}
-	m, ok := findModel(sender, c, modelName)
-	if !ok {
-		if err := guardQuota(c); err != nil {
-			return plan, err
-		}
-		return plan, pluginabi.NewError("unknown_model", "model unavailable for this account", 400)
+	m, err := findModel(sender, c, modelName)
+	if err != nil {
+		return plan, err
 	}
 	effort := chat.ReasoningEffort
 	if effort == "" {
@@ -135,7 +185,10 @@ func beginRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPlan
 	if err != nil {
 		return requestPlan{}, nil, err
 	}
-	release := acquire(plan.AuthKey)
+	release, err := acquire(plan.AuthKey, sender)
+	if err != nil {
+		return requestPlan{}, nil, err
+	}
 	if err = guardQuota(plan.Credential); err == nil {
 		err = plan.bind(req)
 	}
@@ -167,7 +220,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	contentType := strings.ToLower(resp.Headers.Get("Content-Type"))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (!strings.Contains(contentType, "text/event-stream") && !bytes.Contains(resp.Body, []byte("data:"))) {
 		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
-		observeError(plan.Credential.UID, f.Status)
+		observeChatFailure(plan.Credential.UID, f)
 		return pluginapi.ExecutorResponse{}, decisionError(f)
 	}
 
@@ -390,7 +443,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 			return nil, pluginabi.NewError("transport_error", "Doubao Work upstream stream failed", http.StatusServiceUnavailable)
 		}
 		f := classifyUpstream(response.StatusCode, response.Headers, raw)
-		observeError(plan.Credential.UID, f.Status)
+		observeChatFailure(plan.Credential.UID, f)
 		return nil, decisionError(f)
 	}
 

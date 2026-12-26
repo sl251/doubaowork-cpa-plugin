@@ -136,13 +136,13 @@ func TestModelLookupExcludeAndEffort(t *testing.T) {
 			t.Fatal("excluded model doubao-auto still returned")
 		}
 	}
-	m, ok := findModel(failSender, c, "doubaowork/doubao-glm-5-4")
-	if !ok || m.Key != "person-glm-5-4" {
-		t.Fatalf("findModel prefixed = %v, %#v", ok, m)
+	m, err := findModel(failSender, c, "doubaowork/doubao-glm-5-4")
+	if err != nil || m.Key != "person-glm-5-4" {
+		t.Fatalf("findModel prefixed = %v, %#v", err, m)
 	}
-	m2, ok2 := findModel(failSender, c, "person-deepseek-v4-1-flash-261017")
-	if !ok2 || m2.ID != "doubao-deepseek-v4-1-flash" {
-		t.Fatalf("findModel by key = %v, %#v", ok2, m2)
+	m2, err := findModel(failSender, c, "person-deepseek-v4-1-flash-261017")
+	if err != nil || m2.ID != "doubao-deepseek-v4-1-flash" {
+		t.Fatalf("findModel by key = %v, %#v", err, m2)
 	}
 	eff, lv, err := selectEffort(m, "7")
 	if err != nil || eff != "max" || lv != 7 {

@@ -526,7 +526,7 @@ func finalizeQRLogin(sender httpSender, flow *qrLoginFlow, redirectURL string, n
 		TTWid:          findCookie(cookies, "ttwid"),
 		Cookies:        cookies,
 		SessionExpires: earliestSessionExpiry(cookies),
-		UpdatedAt:      now.Unix(),
+		UpdatedAt:      credentialTime(now.Unix()),
 	}
 	if launch, nextCookies, err := fetchLaunchInfo(sender, c, now); err == nil {
 		c.Cookies = nextCookies
@@ -1072,7 +1072,7 @@ func renewOnce(sender httpSender, c credential) (credential, error) {
 	if exp := earliestSessionExpiry(c.Cookies); exp > 0 {
 		c.SessionExpires = exp
 	}
-	c.UpdatedAt = now.Unix()
+	c.UpdatedAt = credentialTime(now.Unix())
 	return c, nil
 }
 
@@ -1120,7 +1120,7 @@ func parseAuth(req pluginapi.AuthParseRequest) pluginapi.AuthParseResponse {
 			Prefix:           metadataText(metadata, "prefix"),
 			ProxyURL:         firstNonEmpty(metadataText(metadata, "proxy_url"), metadataText(metadata, "proxy-url")),
 			Disabled:         disabledJSON(req.RawJSON),
-			StorageJSON:      append([]byte(nil), req.RawJSON...),
+			StorageJSON:      normalizeCredentialTime(append([]byte(nil), req.RawJSON...)),
 			Metadata:         metadata,
 			NextRefreshAfter: nextRefresh(c),
 		},

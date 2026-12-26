@@ -13,9 +13,11 @@ ALIAS = "ark-doubao-seed"
 BASE = "https://ark.cn-beijing.volces.com/api/v3"
 
 
-def create(root, count, *, model=None, key=None):
+def create(root, count, *, model=None, key=None, native_tools=False):
     if not 1 <= count <= 100:
         raise ValueError("Invalid client count")
+    if native_tools and model is not None:
+        raise ValueError("Native tools require Work")
     if model is not None:
         if not re.fullmatch(r"(?:doubao-|ep-)[A-Za-z0-9._-]{1,120}", model):
             raise ValueError("Expected an enabled Doubao model or endpoint ID")
@@ -53,12 +55,18 @@ def create(root, count, *, model=None, key=None):
         admin = secrets.token_urlsafe(32)
         write("admin.key", admin)
         cfg["management"]["secret-key"] = admin
-        cfg["routing"].update({"session-affinity": True, "session-affinity-rebind-on": "never"})
+        cfg["routing"].update({
+            "session-affinity": True, "session-affinity-ttl": "6h",
+            "session-affinity-subagents": False, "session-affinity-rebind-on": "never",
+        })
         cfg["plugins"] = {
             "enabled": True, "dir": str(root / "plugins"),
             "configs": {"doubaowork": {
                 "enabled": True, "max_concurrency": 1, "state_dir": str(root / "state"),
-                "persist_conversations": True,
+                "queue_timeout_sec": 30, "persist_conversations": not native_tools,
+                "native_tools": native_tools, "native_cursor_reuse": native_tools,
+                "auto_delete_conversations": True,
+                "max_prompt_kib": 1024 if native_tools else 224,
             }},
         }
     else:
@@ -78,6 +86,8 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="New private directory, must not exist")
     parser.add_argument("clients", type=int, help="Number of separate client keys (1–100)")
     parser.add_argument("--ark-model", help="Configure paid Ark ONLY, instead of the Work plugin")
+    parser.add_argument("--native-tools", action="store_true",
+                        help="Enable Work agent tools and 6h in-memory session reuse")
     args = parser.parse_args()
     key = os.environ.get("ARK_API_KEY") if args.ark_model is not None else None
     if args.ark_model is not None and not key:
@@ -85,8 +95,10 @@ if __name__ == "__main__":
             sys.exit("ARK_API_KEY is required for non-interactive use")
         key = getpass.getpass("Ark API key (not echoed): ")
     try:
-        create(args.directory, args.clients, model=args.ark_model, key=key)
+        create(args.directory, args.clients, model=args.ark_model, key=key, native_tools=args.native_tools)
     except (OSError, ValueError) as exc:
         sys.exit(str(exc))
     route = ALIAS if args.ark_model else "doubaowork (plugin and account required; encrypted chat cursors, 7-day idle limit)"
+    if args.native_tools:
+        route = "doubaowork (native tools, 6h in-memory cursors)"
     print(f"CPA config ready (not started). Route: {route}. Only share one client-N.key per client.")

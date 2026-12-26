@@ -603,14 +603,30 @@ func matchesModel(m doubaoModel, want string) bool {
 	return false
 }
 
-func findModel(sender httpSender, c credential, model string) (doubaoModel, bool) {
+func findModel(sender httpSender, c credential, model string) (doubaoModel, error) {
 	want := trimModelPrefix(model)
-	for _, m := range fetchModels(sender, c) {
+	models, ok := cachedList(c.UID)
+	var err error
+	if !ok {
+		models, err = reloadModels(sender, c)
+	}
+	for _, m := range applyModelOrder(filterExcludedModels(models), true) {
 		if matchesModel(m, want) {
-			return m, true
+			return m, nil
 		}
 	}
-	return doubaoModel{}, false
+	// A stale catalog can prove a positive match, never a negative one.
+	if err != nil {
+		var f *upstreamFailure
+		if errors.As(err, &f) {
+			return doubaoModel{}, decisionError(f)
+		}
+		if statusOf(err) != 0 {
+			return doubaoModel{}, err
+		}
+		return doubaoModel{}, pluginabiError("catalog_unavailable", "Doubao Work model catalog unavailable", 503)
+	}
+	return doubaoModel{}, pluginabiError("unknown_model", "model unavailable for this account", 400)
 }
 
 // selectEffort resolves the reasoning effort level for a model, accepting

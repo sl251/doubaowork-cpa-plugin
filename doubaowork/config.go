@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	defaultPromptKiB         = 224
-	defaultBridgeName        = "CPA Tool Bridge"
-	defaultToolTurnTimeout   = 180
+	defaultPromptKiB       = 224
+	defaultBridgeName      = "CPA Tool Bridge"
+	defaultToolTurnTimeout = 180
+	defaultQueueTimeout    = 30
 )
 
 type config struct {
@@ -23,9 +24,11 @@ type config struct {
 	PersistConversations bool   `yaml:"persist_conversations"`
 	// NativeTools enables Doubao Work's native runtime_type=2 connector tool
 	// bridge and agents_md instruction channel for agent clients (e.g. DSH).
-	NativeTools bool `yaml:"native_tools"`
+	NativeTools       bool `yaml:"native_tools"`
+	NativeCursorReuse bool `yaml:"native_cursor_reuse"`
+	QueueTimeoutSec   int  `yaml:"queue_timeout_sec"`
 	// AutoDeleteConversations controls whether native_tools automatically
-	// deletes each newly created Doubao Work conversation when its turn ends
+	// deletes new conversations at turn end or after cursor eviction
 	// (unless the caller explicitly requests store:true). Defaults to true.
 	AutoDeleteConversations *bool  `yaml:"auto_delete_conversations"`
 	BridgeConnectorName     string `yaml:"bridge_connector_name"`
@@ -54,6 +57,7 @@ var currentConfig = defaults()
 func defaults() config {
 	return config{
 		MaxConcurrency:      1,
+		QueueTimeoutSec:     defaultQueueTimeout,
 		MaxPromptKiB:        defaultPromptKiB,
 		ClientVersion:       defaultClientVersion,
 		BridgeConnectorName: defaultBridgeName,
@@ -84,6 +88,9 @@ func configure(raw []byte) error {
 	}
 	if c.MaxConcurrency < 1 || c.MaxConcurrency > 10 {
 		return fmt.Errorf("invalid doubaowork plugin configuration: max_concurrency must be 1-10")
+	}
+	if c.QueueTimeoutSec < 1 || c.QueueTimeoutSec > 300 {
+		return fmt.Errorf("invalid doubaowork plugin configuration: queue_timeout_sec must be 1-300")
 	}
 	if c.MaxPromptKiB < 1 || c.MaxPromptKiB > 2048 {
 		return fmt.Errorf("invalid doubaowork plugin configuration: max_prompt_kib must be 1-2048")
@@ -158,7 +165,7 @@ func configure(raw []byte) error {
 	if v != conversations.vault {
 		conversations.vault.close()
 	}
-	if reset || old.NativeTools != c.NativeTools || old.autoDeleteNative() != c.autoDeleteNative() || old.BridgeConnectorName != c.BridgeConnectorName || old.BridgeConnectorID != c.BridgeConnectorID {
+	if reset || old.NativeTools != c.NativeTools || old.NativeCursorReuse != c.NativeCursorReuse || old.autoDeleteNative() != c.autoDeleteNative() || old.BridgeConnectorName != c.BridgeConnectorName || old.BridgeConnectorID != c.BridgeConnectorID {
 		conversations.epoch++
 		resetNativeSessions()
 	}

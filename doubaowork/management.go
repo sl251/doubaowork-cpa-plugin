@@ -423,7 +423,7 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 			if !*cmd.Disabled && a.disabled() && forgetConversations(k) != nil {
 				return adminFailure(503, "state_unavailable")
 			}
-			if ctl.save(a.entry.Name, merged) != nil {
+			if ctl.save(a.entry.Name, normalizeCredentialTime(merged)) != nil {
 				return adminFailure(503, "save_failed")
 			}
 			if *cmd.Disabled && forgetConversations(k) != nil {
