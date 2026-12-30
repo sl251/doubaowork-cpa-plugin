@@ -525,7 +525,6 @@ func startWorker() {
 		})
 	}
 	cfg := getConfig()
-	every(5*time.Second, func() { probeVerifications(ctl, stop) })
 	if !cfg.ReadOnly {
 		every(time.Minute, func() {
 			now := nowFunc()

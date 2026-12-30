@@ -165,12 +165,8 @@ func TestNativeToolDriftDuplicateAndPausedExpiry(t *testing.T) {
 		raw, _ := json.Marshal(other)
 		payload := fmt.Sprintf(`{"messages":[{"role":"user","content":"ask"},{"role":"assistant","tool_calls":[{"id":%q,"type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":%q,"content":"latest result"}]}`, id, id)
 		_, err := execute(pluginapi.ExecutorRequest{StorageJSON: raw, Model: "doubao-auto", Payload: []byte(payload)}, env.sender())
-		if err != nil {
-			t.Fatal(err)
-		}
-		body := string(env.compReqs[len(env.compReqs)-1].Body)
-		if !strings.Contains(body, "latest result") || !strings.Contains(body, `"need_create_conversation":true`) || len(env.uploads) != 0 || !s.waitingForDSH {
-			t.Fatal("unsafe recovery")
+		if statusOf(err) != 409 || len(env.compReqs) != 0 || len(env.uploads) != 0 || !s.waitingForDSH {
+			t.Fatalf("unmatched tool result must not start a new turn: %v", err)
 		}
 	}
 	chat.StoreTrue = true

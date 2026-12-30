@@ -1175,7 +1175,7 @@
           const cleanup = cfg.auto_delete_conversations && cfg.native_tools && !ro
             ? `清理等待 ${cfg.cleanup_delay_sec} 秒，间隔 ${cfg.cleanup_interval_sec} 秒，每批 ${cfg.cleanup_batch_size} 条，软上限 ${cfg.cleanup_max_tracked} 条`
             : "自动清理已停用";
-          get("version").title = `${cleanup} · 每账号最多 ${cfg.native_cursor_max_per_account} 个原生游标 · 验证冷却 ${cfg.verification_cooldown_sec} 秒`;
+          get("version").title = `${cleanup} · 每账号最多 ${cfg.native_cursor_max_per_account} 个原生游标 · 验证限制需人工处理后重新登录`;
         }
         get("revision").textContent = `Doubao Work · v${data.version} · 上海时间`;
         bar.hidden = get("refine").hidden = !multi;

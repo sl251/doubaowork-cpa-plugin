@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -33,6 +34,7 @@ type journal struct {
 	Settings preferences                  `json:"settings"`
 	Checkins map[string]checkinRecord     `json:"checkins"`
 	Paused   map[string]bool              `json:"paused"`
+	Blocked  map[string]string            `json:"blocked,omitempty"`
 	Aliases  map[string]string            `json:"aliases"`
 	Efforts  map[string]map[string]string `json:"efforts"`
 }
@@ -104,6 +106,14 @@ func loadJournal(dir string) error {
 	}
 	if j.Paused == nil {
 		j.Paused = make(map[string]bool)
+	}
+	if j.Blocked == nil {
+		j.Blocked = make(map[string]string)
+	}
+	for _, status := range j.Blocked {
+		if status != "verification_required" && status != "reauth_required" {
+			return errors.New("invalid stored account restriction")
+		}
 	}
 	if j.Aliases == nil {
 		j.Aliases = make(map[string]string)
@@ -210,20 +220,17 @@ type cleanupStats struct {
 }
 
 type accountObservation struct {
-	verificationSince, nextProbe time.Time
-	probeFailures                int
-	probing                      bool
-	Activity                     activityView                  `json:"activity"`
-	Balance                      *float64                      `json:"balance,omitempty"`
-	Monthly                      *monthlyUsage                 `json:"monthly,omitempty"`
-	Quota                        *pluginapi.QuotaFetchResponse `json:"quota,omitempty"`
-	Cleanup                      *cleanupStats                 `json:"cleanup,omitempty"`
-	At                           time.Time                     `json:"quota_at"`
-	Expires                      string                        `json:"plan_expires,omitempty"`
-	Stale                        bool                          `json:"quota_stale"`
-	Paused                       bool                          `json:"paused"`
-	Status                       string                        `json:"status,omitempty"`
-	Cooldown                     time.Time                     `json:"cooldown"`
+	Activity activityView                  `json:"activity"`
+	Balance  *float64                      `json:"balance,omitempty"`
+	Monthly  *monthlyUsage                 `json:"monthly,omitempty"`
+	Quota    *pluginapi.QuotaFetchResponse `json:"quota,omitempty"`
+	Cleanup  *cleanupStats                 `json:"cleanup,omitempty"`
+	At       time.Time                     `json:"quota_at"`
+	Expires  string                        `json:"plan_expires,omitempty"`
+	Stale    bool                          `json:"quota_stale"`
+	Paused   bool                          `json:"paused"`
+	Status   string                        `json:"status,omitempty"`
+	Cooldown time.Time                     `json:"cooldown"`
 }
 
 var accountsRuntime = struct {
@@ -236,8 +243,9 @@ func observation(uid string) accountObservation {
 	accountsRuntime.Lock()
 	defer accountsRuntime.Unlock()
 	o := accountsRuntime.byKey[key]
-	o.Paused = o.Paused || policySnapshot().Paused[key]
-	return o
+	j := policySnapshot()
+	o.Paused = o.Paused || j.Paused[key]
+	return withStoredBlock(o, j.Blocked[key])
 }
 
 func observeCleanup(uid, result string) {
@@ -268,42 +276,72 @@ func observeCleanup(uid, result string) {
 	accountsRuntime.byKey[key] = o
 }
 
-// A bare 429 on a model endpoint is not evidence of exhausted account credit.
-// Keep auth, catalog and quota endpoint guards account-wide.
+// Do not confuse an upstream availability limit with exhausted credit. For
+// inference, hold the account conservatively until the upstream retry hint
+// expires, even for generic limits. Never rotate to escape a refusal.
 func observeChatFailure(uid string, f *upstreamFailure) {
 	if f.GenericRateLimit {
 		f.Code = pluginabi.ErrorCodeTransientRateLimit
 		f.CredentialScoped = false
-		return
 	}
-	observeError(uid, f.Status)
+	observeFailure(uid, f.Status, f.RetryAfter)
+}
+
+func withStoredBlock(o accountObservation, status string) accountObservation {
+	if status == "reauth_required" || status == "verification_required" && o.Status != "reauth_required" {
+		o.Status = status
+	}
+	return o
 }
 
 func observeError(uid string, status int) {
+	observeFailure(uid, status, 0)
+}
+
+func observeFailure(uid string, status, retryAfter int) {
 	key := accountKey(uid)
 	accountsRuntime.Lock()
 	defer accountsRuntime.Unlock()
-	o := accountsRuntime.byKey[key]
+	stored := policySnapshot().Blocked[key]
+	o := withStoredBlock(accountsRuntime.byKey[key], stored)
 	switch status {
 	case 401:
-		o.resetVerification()
 		o.Status = "reauth_required"
+		o.Cooldown = time.Time{}
 	case 403:
 		if o.Status == "reauth_required" {
 			return
 		}
 		o.Status = "verification_required"
-		o.verificationSince = nowFunc()
-		o.nextProbe = o.verificationSince.Add(time.Duration(getConfig().VerificationCooldownSec) * time.Second)
-		o.probeFailures = 0
+		o.Cooldown = time.Time{}
 	case 429:
 		if o.Status == "verification_required" || o.Status == "reauth_required" {
 			return
 		}
 		o.Status = "cooldown"
-		o.Cooldown = nowFunc().Add(30 * time.Second)
+		// An excessively long server hint must not overflow Duration.
+		seconds := min(int64(max(30, retryAfter)), int64((1<<63-1)/time.Second))
+		until := nowFunc().Add(time.Duration(seconds) * time.Second)
+		if until.After(o.Cooldown) {
+			o.Cooldown = until
+		}
+	default:
+		return
 	}
 	accountsRuntime.byKey[key] = o
+	// Read-only mode never writes private state. If persistence itself fails,
+	// retain the process-local block; do not allow this worker to resume.
+	if (o.Status == "verification_required" || o.Status == "reauth_required") && stored != o.Status && !getConfig().ReadOnly {
+		if err := updatePolicy(func(j *journal) bool {
+			if j.Blocked == nil {
+				j.Blocked = make(map[string]string)
+			}
+			j.Blocked[key] = o.Status
+			return true
+		}); err != nil {
+			slog.Warn("could not persist account restriction")
+		}
+	}
 }
 func observeBalance(uid string, q pluginapi.QuotaFetchResponse, summary doubaoQuotaSummaryData) {
 	key := accountKey(uid)
@@ -344,16 +382,28 @@ func observeBalance(uid string, q pluginapi.QuotaFetchResponse, summary doubaoQu
 	accountsRuntime.byKey[key] = o
 }
 
-// Explicit sign-in supersedes an outstanding verification probe.
+// Only successful explicit sign-in, after the operator has handled any
+// restriction through the official service, removes this local block. No
+// Passport/background probe or quota refresh may remove it.
 func restoredLogin(uid string) error {
 	if err := forgetConversations(accountKey(uid)); err != nil {
 		return err
 	}
 	accountsRuntime.Lock()
 	key := accountKey(uid)
-	o := accountsRuntime.byKey[key]
+	o := withStoredBlock(accountsRuntime.byKey[key], policySnapshot().Blocked[key])
 	if o.Status == "reauth_required" || o.Status == "verification_required" {
-		o.resetVerification()
+		if err := updatePolicy(func(j *journal) bool {
+			if _, ok := j.Blocked[key]; !ok {
+				return false
+			}
+			delete(j.Blocked, key)
+			return true
+		}); err != nil {
+			accountsRuntime.Unlock()
+			return err
+		}
+		o.Cooldown = time.Time{}
 		o.Status = ""
 		accountsRuntime.byKey[key] = o
 	}
@@ -369,11 +419,10 @@ func guardSession(c credential) error {
 		return pluginabiError("reauth_required", "Doubao Work sign-in expired", 401)
 	}
 	if o.Status == "verification_required" {
-		left := o.nextProbe.Sub(nowFunc())
-		return decisionError(&upstreamFailure{Code: "verification_required", Message: "Doubao Work verification pending", Status: 403, CredentialScoped: true, RetryAfter: max(30, int((left+time.Second-1)/time.Second))})
+		return decisionError(&upstreamFailure{Code: "verification_required", Message: "Doubao Work verification pending; resolve it through the official service and explicitly sign in again", Status: 403, CredentialScoped: true})
 	}
 	if left := o.Cooldown.Sub(nowFunc()); left > 0 {
-		return decisionError(&upstreamFailure{Code: "rate_limited", Status: 429, Message: "Doubao Work temporary cooldown", CredentialScoped: true, RetryAfter: int((left + time.Second - 1) / time.Second)})
+		return decisionError(&upstreamFailure{Code: "rate_limited", Status: 429, Message: "Doubao Work temporary cooldown", CredentialScoped: true, RetryAfter: int(left/time.Second) + 1})
 	}
 	return nil
 }
