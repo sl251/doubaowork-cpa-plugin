@@ -126,3 +126,19 @@ func TestSideReadFailureAndCompletedEOF(t *testing.T) {
 		})
 	}
 }
+
+func TestUnconfirmedFeedbackAfterCompletionStillRetainsRemoteState(t *testing.T) {
+	testStore(t)
+	s := newLiveToolSession(testCredential(), "fixture", nativeBuildResult{}, parsedChatRequest{}, time.Second)
+	s.parser.finished = true
+	s.autoDelete, s.owned = true, true
+	s.failToolFeedback(fmt.Errorf("unconfirmed fixture receipt"))
+	if s.sideError() == nil || s.autoDelete || s.owned {
+		t.Fatal("ambiguous feedback after completion must retain remote state")
+	}
+	select {
+	case <-s.closed:
+	default:
+		t.Fatal("session was not closed")
+	}
+}

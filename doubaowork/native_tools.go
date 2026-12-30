@@ -1043,6 +1043,16 @@ func (s *liveToolSession) pushCompEvent(ev doubaoEvent) bool {
 // A broken tool side channel must terminate the active turn rather than
 // leave the completion consumer waiting or announce a successful tool pause.
 func (s *liveToolSession) failSide(err error) {
+	s.endSideFailure(err, true)
+}
+
+// Completion can finish before a submitted feedback request returns. An
+// unconfirmed feedback receipt remains a failure regardless of that ordering.
+func (s *liveToolSession) failToolFeedback(err error) {
+	s.endSideFailure(err, false)
+}
+
+func (s *liveToolSession) endSideFailure(err error, ignoreFinished bool) {
 	if err == nil {
 		return
 	}
@@ -1053,7 +1063,7 @@ func (s *liveToolSession) failSide(err error) {
 		return
 	default:
 	}
-	if s.parser.finished || s.sideFailure != nil {
+	if (ignoreFinished && s.parser.finished) || s.sideFailure != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -1448,7 +1458,7 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 					"message": "Local sandbox workspace commands are disabled in CPA proxy.",
 				},
 			}, nowFunc())
-			s.failSide(err)
+			s.failToolFeedback(err)
 		}
 		return
 	}
@@ -1485,7 +1495,7 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 		}
 		names := s.declaredToolNames()
 		msg := fmt.Sprintf("Built-in local tool %q is unavailable in this proxy runtime. Call only declared client tools: %s.", tc.Name, strings.Join(names, ", "))
-		s.failSide(uploadNativeBuiltinRejection(s.background, s.cred, s.sandboxID, tc.ID, tc.Name, rawInputStr, msg))
+		s.failToolFeedback(uploadNativeBuiltinRejection(s.background, s.cred, s.sandboxID, tc.ID, tc.Name, rawInputStr, msg))
 		return
 	}
 
@@ -1538,13 +1548,13 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	if s.waitingForDSH {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		s.failSide(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true))
+		s.failToolFeedback(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true))
 		return
 	}
 	if s.callCount >= maxNativeCallsPerTurn {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		s.failSide(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true))
+		s.failToolFeedback(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true))
 		return
 	}
 	if len(nativeSessions.byCallID) >= maxNativePausedCalls {
@@ -1583,7 +1593,7 @@ func (s *liveToolSession) autoCorrectConnectorCall(nativeID, rawInput, errText s
 		s.pushCompEvent(doubaoEvent{Err: &upstreamFailure{Code: "invalid_tool_call", Status: 502, Message: "Doubao Work repeatedly produced invalid tool calls"}})
 		return
 	}
-	s.failSide(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, nativeID, rawInput, errText, true))
+	s.failToolFeedback(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, nativeID, rawInput, errText, true))
 }
 
 func (s *liveToolSession) declaredToolNames() []string {
@@ -1885,7 +1895,7 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 	nativeSessions.Unlock()
 
 	if err := uploadNativeConnectorResult(sender, c, sandboxID, nativeID, nativeInput, resultText, isError); err != nil {
-		s.failSide(err)
+		s.failToolFeedback(err)
 		s.close()
 		return nil, err
 	}
