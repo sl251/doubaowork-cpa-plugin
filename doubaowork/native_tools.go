@@ -801,19 +801,21 @@ type liveToolSession struct {
 	pauseTimer    *time.Timer
 
 	// Both upstream pumps can outlive the downstream request that started them.
-	input        streamInput
-	open         func(pluginapi.HTTPRequest) (hostStreamResponse, error)
-	background   backgroundSender
-	sideStreamID string
-	compStreamID string
-	parser       *doubaoEvents
-	compEvents   chan doubaoEvent
-	compReading  bool
-	readStarted  chan struct{}
-	toolCalls    chan nativePendingCall
-	closed       chan struct{}
-	closeOnce    sync.Once
-	sideFailure  error // first side-channel fault, protected by mu
+	input           streamInput
+	open            func(pluginapi.HTTPRequest) (hostStreamResponse, error)
+	background      backgroundSender
+	sideStreamID    string
+	compStreamID    string
+	parser          *doubaoEvents
+	compEvents      chan doubaoEvent
+	compReading     bool
+	readStarted     chan struct{}
+	toolCalls       chan nativePendingCall
+	closed          chan struct{}
+	closeOnce       sync.Once
+	sideFailure     error // first side-channel fault, protected by mu
+	feedbackPending int   // registered before a feedback POST; protected by mu
+	feedbackSealed  bool  // terminal cleanup/cursor decision already made
 
 	expiring       bool
 	waitingForDSH  bool
@@ -915,6 +917,12 @@ func (s *liveToolSession) close() {
 		sideID := s.sideStreamID
 		compID := s.compStreamID
 		activeCall := s.activeCallID
+		s.feedbackSealed = true
+		if s.feedbackPending > 0 {
+			// A completion/cancellation can overtake the feedback response.
+			// Never queue deletion with an unconfirmed side effect in flight.
+			s.autoDelete, s.owned = false, false
+		}
 		autoDelete := s.autoDelete
 		createdAt := s.createdAt
 		createdNew := s.createdNew
@@ -1040,19 +1048,52 @@ func (s *liveToolSession) pushCompEvent(ev doubaoEvent) bool {
 	}
 }
 
+// Hold the session lock before admitting a feedback POST. Terminal cursor
+// detach/close seals the session against later submissions. Pending feedback
+// prevents cleanup authority from crossing either terminal path.
+func (s *liveToolSession) reserveFeedbackLocked() bool {
+	select {
+	case <-s.closed:
+		return false
+	default:
+	}
+	if s.expiring || s.feedbackSealed || s.parser.finished {
+		return false
+	}
+	s.feedbackPending++
+	return true
+}
+
+func (s *liveToolSession) sendFeedback(post func() error) {
+	s.mu.Lock()
+	reserved := s.reserveFeedbackLocked()
+	s.mu.Unlock()
+	if reserved {
+		s.finishFeedback(post())
+	}
+}
+
+func (s *liveToolSession) finishFeedback(err error) {
+	s.mu.Lock()
+	s.feedbackPending--
+	if err == nil {
+		s.mu.Unlock()
+		return
+	}
+	// Keep the decrement and revocation atomic: neither close nor cursor
+	// detach can see zero pending while ownership is still valid on failure.
+	s.autoDelete, s.owned = false, false
+	s.expiring = true
+	if s.sideFailure == nil {
+		s.sideFailure = err
+	}
+	s.mu.Unlock()
+	s.close()
+}
+
 // A broken tool side channel must terminate the active turn rather than
 // leave the completion consumer waiting or announce a successful tool pause.
 func (s *liveToolSession) failSide(err error) {
-	s.endSideFailure(err, true)
-}
-
-// Completion can finish before a submitted feedback request returns. An
-// unconfirmed feedback receipt remains a failure regardless of that ordering.
-func (s *liveToolSession) failToolFeedback(err error) {
-	s.endSideFailure(err, false)
-}
-
-func (s *liveToolSession) endSideFailure(err error, ignoreFinished bool) {
 	if err == nil {
 		return
 	}
@@ -1063,7 +1104,7 @@ func (s *liveToolSession) endSideFailure(err error, ignoreFinished bool) {
 		return
 	default:
 	}
-	if (ignoreFinished && s.parser.finished) || s.sideFailure != nil {
+	if s.parser.finished || s.sideFailure != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -1450,15 +1491,20 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	}
 	if frame.EventType == 2 || frame.Type == "COMMAND" {
 		if frame.Command != nil && frame.Command.NeedAck && frame.Command.ID != "" {
-			_, err := postWorkToolJSON(s.background, s.cred, toolLocalCmdResultPath, map[string]any{
-				"device_id": s.cred.DeviceID,
-				"command_result": map[string]any{
-					"id":      frame.Command.ID,
-					"code":    1,
-					"message": "Local sandbox workspace commands are disabled in CPA proxy.",
-				},
-			}, nowFunc())
-			s.failToolFeedback(err)
+			s.sendFeedback(func() error {
+				if err := guardSession(s.cred); err != nil {
+					return err
+				}
+				_, err := postWorkToolJSON(s.background, s.cred, toolLocalCmdResultPath, map[string]any{
+					"device_id": s.cred.DeviceID,
+					"command_result": map[string]any{
+						"id":      frame.Command.ID,
+						"code":    1,
+						"message": "Local sandbox workspace commands are disabled in CPA proxy.",
+					},
+				}, nowFunc())
+				return err
+			})
 		}
 		return
 	}
@@ -1495,7 +1541,9 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 		}
 		names := s.declaredToolNames()
 		msg := fmt.Sprintf("Built-in local tool %q is unavailable in this proxy runtime. Call only declared client tools: %s.", tc.Name, strings.Join(names, ", "))
-		s.failToolFeedback(uploadNativeBuiltinRejection(s.background, s.cred, s.sandboxID, tc.ID, tc.Name, rawInputStr, msg))
+		s.sendFeedback(func() error {
+			return uploadNativeBuiltinRejection(s.background, s.cred, s.sandboxID, tc.ID, tc.Name, rawInputStr, msg)
+		})
 		return
 	}
 
@@ -1548,13 +1596,17 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	if s.waitingForDSH {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		s.failToolFeedback(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true))
+		s.sendFeedback(func() error {
+			return uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true)
+		})
 		return
 	}
 	if s.callCount >= maxNativeCallsPerTurn {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		s.failToolFeedback(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true))
+		s.sendFeedback(func() error {
+			return uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true)
+		})
 		return
 	}
 	if len(nativeSessions.byCallID) >= maxNativePausedCalls {
@@ -1593,7 +1645,9 @@ func (s *liveToolSession) autoCorrectConnectorCall(nativeID, rawInput, errText s
 		s.pushCompEvent(doubaoEvent{Err: &upstreamFailure{Code: "invalid_tool_call", Status: 502, Message: "Doubao Work repeatedly produced invalid tool calls"}})
 		return
 	}
-	s.failToolFeedback(uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, nativeID, rawInput, errText, true))
+	s.sendFeedback(func() error {
+		return uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, nativeID, rawInput, errText, true)
+	})
 }
 
 func (s *liveToolSession) declaredToolNames() []string {
@@ -1856,7 +1910,7 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 		return nil, errNativeSessionNotFound
 	}
 	s.mu.Lock()
-	if s.expiring || !s.waitingForDSH || s.activeCallID != callID {
+	if !s.waitingForDSH || s.activeCallID != callID || !s.reserveFeedbackLocked() {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
 		return nil, errNativeSessionNotFound
@@ -1894,9 +1948,9 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 	nativeSessions.retiredCalls[callID] = now.Add(nativeRetiredCallTTL)
 	nativeSessions.Unlock()
 
-	if err := uploadNativeConnectorResult(sender, c, sandboxID, nativeID, nativeInput, resultText, isError); err != nil {
-		s.failToolFeedback(err)
-		s.close()
+	err := uploadNativeConnectorResult(sender, c, sandboxID, nativeID, nativeInput, resultText, isError)
+	s.finishFeedback(err)
+	if err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -2075,6 +2129,11 @@ func (s *liveToolSession) detachCursor() (nativeCursorEntry, bool) {
 	case <-s.closed:
 		return nativeCursorEntry{}, false
 	default:
+	}
+	s.feedbackSealed = true
+	if s.feedbackPending > 0 || s.sideFailure != nil {
+		s.autoDelete, s.owned = false, false
+		return nativeCursorEntry{}, false
 	}
 	cursor := s.parser.cursor
 	if !s.parser.finished || !s.parser.acknowledged || s.parser.keepConversation || positiveID(cursor.id) == 0 || positiveID(cursor.section) == 0 || cursor.index <= s.prior.index {

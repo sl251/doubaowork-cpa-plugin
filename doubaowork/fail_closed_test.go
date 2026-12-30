@@ -127,18 +127,110 @@ func TestSideReadFailureAndCompletedEOF(t *testing.T) {
 	}
 }
 
-func TestUnconfirmedFeedbackAfterCompletionStillRetainsRemoteState(t *testing.T) {
-	testStore(t)
-	s := newLiveToolSession(testCredential(), "fixture", nativeBuildResult{}, parsedChatRequest{}, time.Second)
-	s.parser.finished = true
-	s.autoDelete, s.owned = true, true
-	s.failToolFeedback(fmt.Errorf("unconfirmed fixture receipt"))
-	if s.sideError() == nil || s.autoDelete || s.owned {
-		t.Fatal("ambiguous feedback after completion must retain remote state")
+func TestPendingFeedbackCannotGrantCleanupOrCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		commit    bool
+		continued bool
+	}{
+		{name: "fresh_close"},
+		{name: "fresh_cursor", commit: true},
+		{name: "leased_cursor", commit: true, continued: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := testStore(t)
+			if err := configure([]byte("state_dir: " + dir + "\nnative_tools: true\n")); err != nil {
+				t.Fatal(err)
+			}
+			c := testCredential()
+			build := nativeBuildResult{localConvID: "local_fixture", autoDelete: true, reuse: tc.commit}
+			if tc.continued {
+				build = nativeBuildResult{priorCursor: workCursor{"99", "11", 1}, reuse: true, owned: true,
+					cleanup: nativeCleanup{c.UID, "99", "local_fixture", "fixture", nowFunc(), nowFunc()}}
+			}
+			s := newLiveToolSession(c, "fixture", build, parsedChatRequest{}, time.Second)
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			requests := 0
+			sender := fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				if r.Method != "POST" || !strings.Contains(r.URL, toolLocalUploadPath) {
+					return pluginapi.HTTPResponse{}, errors.New("wrong synthetic endpoint")
+				}
+				requests++
+				close(entered)
+				<-release // upstream accepted the POST, but has not returned a receipt
+				return pluginapi.HTTPResponse{}, errors.New("receipt lost")
+			})
+			go func() {
+				defer close(done)
+				s.sendFeedback(func() error {
+					return uploadNativeConnectorResult(sender, c, "fixture", "fixture-call", "{}", "result", false)
+				})
+			}()
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+				<-done
+			}()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("feedback POST did not begin")
+			}
+			// Independent completion consumer reaches terminal state and can
+			// actually persist a cursor and/or close before the POST returns.
+			s.mu.Lock()
+			s.parser.finished, s.parser.acknowledged = true, true
+			s.parser.cursor = workCursor{"99", "11", 2}
+			s.parser.ackLocalID = "local_fixture"
+			s.mu.Unlock()
+			if tc.commit {
+				s.commitHistory([]normalizedMessage{{Role: "user", Content: "fixture"}}, s.sysDigest, "done")
+			}
+			s.close()
+			assertRetained := func() {
+				t.Helper()
+				nativeSessions.Lock()
+				cursors, pending := len(nativeSessions.history), len(nativeSessions.pending)
+				nativeSessions.Unlock()
+				flushNativeState()
+				if cursors != 0 || pending != 0 || len(readStateList[diskCursor](dir, cursorFile)) != 0 || len(readStateList[nativeCleanup](dir, cleanupFile)) != 0 {
+					t.Fatal("in-flight feedback leaked cursor or deletion authority")
+				}
+			}
+			assertRetained()
+			close(release)
+			<-done
+			assertRetained()
+			if statusOf(s.sideError()) != 409 || s.autoDelete || s.owned || s.feedbackPending != 0 || requests != 1 {
+				t.Fatal("late receipt failure did not preserve remote state")
+			}
+			s.sendFeedback(func() error {
+				t.Fatal("terminal session admitted a new feedback POST")
+				return nil
+			})
+		})
 	}
-	select {
-	case <-s.closed:
-	default:
-		t.Fatal("session was not closed")
+}
+
+func TestConfirmedFeedbackKeepsNormalCleanup(t *testing.T) {
+	dir := testStore(t)
+	if err := configure([]byte("state_dir: " + dir + "\nnative_tools: true\n")); err != nil {
+		t.Fatal(err)
+	}
+	c := testCredential()
+	s := newLiveToolSession(c, "fixture", nativeBuildResult{localConvID: "local_confirmed", autoDelete: true}, parsedChatRequest{}, time.Second)
+	s.sendFeedback(func() error { return nil })
+	s.parser.finished, s.parser.acknowledged = true, true
+	s.parser.cursor = workCursor{"99", "11", 2}
+	s.parser.ackLocalID = "local_confirmed"
+	s.close()
+	nativeSessions.Lock()
+	_, queued := nativeSessions.pending[remoteConversation{c.UID, "99"}]
+	nativeSessions.Unlock()
+	if !queued {
+		t.Fatal("confirmed feedback incorrectly revoked normal cleanup")
 	}
 }
