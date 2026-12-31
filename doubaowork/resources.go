@@ -196,8 +196,9 @@ func serveLoginPage() pluginapi.ManagementResponse {
 		Headers: http.Header{
 			"Content-Type":            {"text/html; charset=utf-8"},
 			"Cache-Control":           {"no-store"},
+			"Referrer-Policy":         {"no-referrer"},
 			"X-Content-Type-Options":  {"nosniff"},
-			"Content-Security-Policy": {"default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"},
+			"Content-Security-Policy": {"default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'"},
 		},
 		Body: []byte(loginPageHTML),
 	}
@@ -333,10 +334,11 @@ const loginPageHTML = `<!doctype html>
       border: 1px solid var(--border);
       text-align: left;
     }
-    .key-box.hidden { display: none; }
     .key-box label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .key-row { display: flex; gap: 8px; align-items: center; }
     .key-box input {
-      width: 100%;
+      flex: 1 1 auto;
+      min-width: 0;
       padding: 8px 10px;
       border-radius: 8px;
       border: 1px solid var(--border);
@@ -344,6 +346,8 @@ const loginPageHTML = `<!doctype html>
       color: var(--text);
       font-size: 13px;
     }
+    .key-box button { flex: 0 0 auto; padding: 8px 12px; font-size: 13px; }
+    .key-note { margin: 6px 0 0; font-size: 11px; color: var(--muted); }
     .hint { font-size: 12px; color: var(--muted); margin: 0; line-height: 1.55; }
   </style>
 </head>
@@ -354,9 +358,13 @@ const loginPageHTML = `<!doctype html>
       <h1 id="title">豆包工作 · Doubao Work</h1>
     </div>
     <p id="sub" class="sub">使用手机「豆包」App 扫码登录，凭证将直接保存至当前 CPA 网关，无需单独暴露端口。</p>
-    <div id="keyBox" class="key-box hidden">
+    <div id="keyBox" class="key-box">
       <label id="keyLabel" for="keyInput">CPA 管理密钥（仅保存在当前页面内存）</label>
-      <input id="keyInput" type="password" autocomplete="off" placeholder="输入管理密钥后点击生成二维码">
+      <div class="key-row">
+        <input id="keyInput" type="password" autocomplete="off" placeholder="粘贴管理密钥后点击使用或生成二维码">
+        <button id="useKeyBtn" type="button">使用管理密钥</button>
+      </div>
+      <p id="keyNote" class="key-note">若从管理面板打开会自动填入；也可直接在此输入。</p>
     </div>
     <div id="qrWrap" class="qr-wrap hidden">
       <img id="qrImg" alt="Doubao Work Login QR Code">
@@ -375,17 +383,26 @@ const loginPageHTML = `<!doctype html>
           title: "豆包工作 · Doubao Work",
           sub: "使用手机「豆包」App 扫码登录，凭证将直接保存至当前 CPA 网关，无需单独暴露端口。",
           keyLabel: "CPA 管理密钥（仅保存在当前页面内存）",
-          keyPlaceholder: "输入管理密钥后点击生成二维码",
+          keyPlaceholder: "粘贴管理密钥后点击使用或生成二维码",
+          useKey: "使用管理密钥",
+          keyNoteIdle: "若从管理面板打开会自动填入；也可直接在此输入。",
+          keyNoteLoaded: "已从管理面板自动载入管理密钥（仅保存在内存，地址栏已清除）。",
+          keyNoteUpdated: "已更新内存中的管理密钥。",
           idle: "点击下方按钮发起扫码登录。",
           start: "生成登录二维码",
+          retry: "重试获取二维码",
           restart: "重新生成二维码",
           cancel: "取消",
           starting: "正在向豆包请求登录二维码…",
           waiting: "等待手机豆包 App 扫码登录…",
           scanned: "已扫码，请在手机豆包 App 中点击确认登录…",
           success: "登录成功！凭证已保存至当前网关，可返回凭证列表查看。",
+          successNamed: "登录成功！账号：{name}，凭证已保存至当前网关，可返回凭证列表查看。",
           cancelled: "已取消本次扫码登录。",
           authRequired: "需要 CPA 管理密钥才能发起登录，请在上方输入后重试。",
+          pollAuthFailed: "登录已失效或鉴权失败，请检查管理密钥后重新生成二维码。",
+          pollNetworkFailed: "轮询登录状态连续失败，请检查网络或重新生成二维码。",
+          qrExpiredGone: "二维码会话已失效或不存在，请重新生成二维码。",
           failed: "发起或完成扫码登录失败：",
           invalidFlow: "登录接口未返回有效的二维码流程标识。",
           hint: "二维码每分钟自动刷新，5 分钟内有效；确认登录后可直接返回凭证列表查看。"
@@ -394,17 +411,26 @@ const loginPageHTML = `<!doctype html>
           title: "Doubao Work Sign-In",
           sub: "Scan with the Doubao mobile app to save credentials directly to this CPA gateway without exposing a separate port.",
           keyLabel: "CPA management key (kept in page memory only)",
-          keyPlaceholder: "Enter management key, then generate QR code",
+          keyPlaceholder: "Paste management key, then apply or generate QR",
+          useKey: "Apply key",
+          keyNoteIdle: "Auto-filled when opened from the panel; or enter it here.",
+          keyNoteLoaded: "Management key loaded from panel into memory only (URL fragment cleared).",
+          keyNoteUpdated: "In-memory management key updated.",
           idle: "Click below to start QR code sign-in.",
           start: "Generate QR Code",
+          retry: "Retry QR Code",
           restart: "Generate New QR",
           cancel: "Cancel",
           starting: "Requesting Doubao QR code…",
           waiting: "Scan the QR code with the Doubao app…",
           scanned: "QR scanned — confirm sign-in in the Doubao app…",
           success: "Signed in! Credential saved to CPA. You can return to the credentials list.",
+          successNamed: "Signed in as {name}! Credential saved to CPA. You can return to the credentials list.",
           cancelled: "Sign-in cancelled.",
           authRequired: "CPA management key required. Enter it above and try again.",
+          pollAuthFailed: "Sign-in expired or unauthorized. Check the management key and generate a new QR code.",
+          pollNetworkFailed: "Repeated polling errors. Check your connection and generate a new QR code.",
+          qrExpiredGone: "QR session expired or missing. Please generate a new QR code.",
           failed: "Sign-in failed: ",
           invalidFlow: "OAuth start did not return a valid QR flow identifier.",
           hint: "QR codes refresh automatically every minute during the 5-minute sign-in window."
@@ -412,6 +438,10 @@ const loginPageHTML = `<!doctype html>
       };
 
       var lang = "zh";
+      var keyNoteKey = "keyNoteIdle";
+      var memKey = "";
+      loadKeyFromHash();
+
       function syncHostContext() {
         var hostTheme = "";
         var hostLang = "";
@@ -433,9 +463,10 @@ const loginPageHTML = `<!doctype html>
 
       var titleEl = document.getElementById("title");
       var subEl = document.getElementById("sub");
-      var keyBox = document.getElementById("keyBox");
       var keyLabel = document.getElementById("keyLabel");
       var keyInput = document.getElementById("keyInput");
+      var useKeyBtn = document.getElementById("useKeyBtn");
+      var keyNote = document.getElementById("keyNote");
       var qrWrap = document.getElementById("qrWrap");
       var qrImg = document.getElementById("qrImg");
       var statusEl = document.getElementById("status");
@@ -450,37 +481,67 @@ const loginPageHTML = `<!doctype html>
       var activeQrVer = 1;
       var pollTimer = null;
       var qrTimer = null;
+      var imageTimer = null;
+      var expiryTimer = null;
       var phase = "idle";
+      var hasQR = false;
+      var MAX_POLL_FAILS = 5;
 
       function t(k) { return COPY[lang][k] || COPY.zh[k] || ""; }
+
+      function loadKeyFromHash() {
+        var rawHash = "";
+        try { rawHash = window.location.hash || ""; } catch (e) { rawHash = ""; }
+        if (!rawHash || rawHash.length < 2) return;
+        try {
+          window.history.replaceState(null, "", window.location.href.split("#")[0]);
+        } catch (e) {
+          window.location.replace(window.location.href.split("#")[0]);
+          return;
+        }
+        var parsed = "";
+        try {
+          var params = new URLSearchParams(rawHash.slice(1));
+          parsed = (params.get("mkey") || "").trim();
+        } catch (e) {}
+        if (parsed) {
+          memKey = parsed;
+          keyNoteKey = "keyNoteLoaded";
+        }
+      }
 
       function applyCopy() {
         titleEl.textContent = t("title");
         subEl.textContent = t("sub");
         keyLabel.textContent = t("keyLabel");
         keyInput.placeholder = t("keyPlaceholder");
+        useKeyBtn.textContent = t("useKey");
+        keyNote.textContent = t(keyNoteKey);
         cancelBtn.textContent = t("cancel");
         hintEl.textContent = t("hint");
-        startBtn.textContent = phase === "idle" ? t("start") : t("restart");
+        startBtn.textContent = hasQR ? t("restart") : (phase === "error" ? t("retry") : t("start"));
         if (phase === "idle") setStatus(t("idle"), "muted");
       }
 
       function setStatus(text, cls) {
-        statusEl.textContent = text;
+        statusEl.textContent = memKey ? String(text).split(memKey).join("***") : text;
         statusEl.className = "status" + (cls ? " " + cls : "");
       }
 
       function clearTimers() {
         if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
         if (qrTimer) { clearTimeout(qrTimer); qrTimer = null; }
+        clearTimeout(imageTimer);
+        clearTimeout(expiryTimer);
       }
 
       function mgmtFetch(relPath, options) {
-        var opts=Object.assign({cache:"no-store",credentials:"same-origin",redirect:"error"},options||{});
-        opts.headers=Object.assign({"Accept":"application/json"},opts.headers||{});
-        var key=keyInput.value.trim();
-        if(key) opts.headers.Authorization="Bearer "+key;
-        return fetch(relPath,opts);
+        var opts = Object.assign({ cache: "no-store", credentials: "same-origin", redirect: "error" }, options || {});
+        opts.headers = Object.assign({ "Accept": "application/json" }, opts.headers || {});
+        var key = memKey;
+        if (key) opts.headers.Authorization = "Bearer " + key;
+        opts.signal = AbortSignal.timeout(30000);
+        return fetch(relPath, opts);
       }
 
       function cancelSession(state, apiVer) {
@@ -503,19 +564,34 @@ const loginPageHTML = `<!doctype html>
         if (shouldCancel && prevState) cancelSession(prevState, prevVer);
       }
 
+      function notifyOpenerSuccess() {
+        try {
+          if (window.opener && typeof window.opener.postMessage === "function") {
+            window.opener.postMessage({ type: "doubaowork-login-success" }, window.location.origin);
+          }
+        } catch (e) {}
+      }
+
       function startSignIn() {
         stopActive(true);
+        if (keyInput.value.trim()) {
+          memKey = keyInput.value.trim();
+          keyNoteKey = "keyNoteUpdated";
+          keyNote.textContent = t(keyNoteKey);
+        }
+        keyInput.value = "";
         var gen = activeGen;
         phase = "starting";
+        hasQR = false;
         startBtn.disabled = true;
-        startBtn.textContent = t("restart");
+        startBtn.textContent = t("start");
         qrWrap.classList.add("hidden");
         setStatus(t("starting"), "");
 
         var apiVer = "v8";
         mgmtFetch("../../../../v8/management/oauth/auth-url?provider=doubaowork")
           .then(function (r) {
-            if (r.status === 404) {
+            if (gen === activeGen && r.status === 404) {
               apiVer = "v0";
               return mgmtFetch("../../../../v0/management/doubaowork-auth-url");
             }
@@ -524,18 +600,15 @@ const loginPageHTML = `<!doctype html>
           .then(function (r) {
             if (gen !== activeGen) return null;
             if (r.status === 401 || r.status === 403) {
-              keyBox.classList.remove("hidden");
+              keyInput.focus();
               throw new Error(t("authRequired"));
             }
-            return r.text().then(function (txt) {
-              var body = null;
-              try { body = JSON.parse(txt); } catch (e) {}
-              if (!r.ok) throw new Error((body && (body.error || body.message)) || ("HTTP " + r.status));
-              return body;
-            });
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.json();
           })
           .then(function (data) {
-            if (!data || gen !== activeGen) return;
+            if (gen !== activeGen) return;
+            if (!data) throw new Error(t("invalidFlow"));
             var flow = "";
             try {
               flow = new URL(String(data.url || ""), window.location.href).searchParams.get("flow") || "";
@@ -543,31 +616,69 @@ const loginPageHTML = `<!doctype html>
             if (!/^[0-9a-f]{32}$/.test(flow) || !data.state) {
               throw new Error(t("invalidFlow"));
             }
-            keyBox.classList.add("hidden");
             activeState = String(data.state);
             activeFlow = flow;
             activeApiVersion = apiVer;
             activeQrVer = 1;
-            phase = "waiting";
-            startBtn.disabled = false;
-            cancelBtn.style.display = "inline-block";
-            qrImg.src = "./qr-image?flow=" + flow + "&v=1";
-            qrWrap.classList.remove("hidden");
-            setStatus(t("waiting"), "");
-            scheduleStatusPoll(gen, 1500);
-            scheduleQrPoll(gen, 1500);
+            expiryTimer = setTimeout(function () {
+              if (gen === activeGen) failPolling(t("qrExpiredGone"), false);
+            }, 300000);
+            showQR(gen, 1);
           })
           .catch(function (err) {
             if (gen !== activeGen) return;
             phase = "error";
+            hasQR = false;
             startBtn.disabled = false;
+            startBtn.textContent = t("retry");
             cancelBtn.style.display = "none";
-            var msg = err && err.message ? err.message : String(err);
+            var msg = err && err.message === t("authRequired") ? t("authRequired") : t("invalidFlow");
             setStatus(msg === t("authRequired") ? msg : (t("failed") + msg), "err");
           });
       }
 
-      function scheduleStatusPoll(gen, delayMs) {
+      function showQR(gen, version) {
+        var img = new Image();
+        img.id = "qrImg";
+        img.alt = qrImg.alt;
+        img.onload = function () {
+          if (gen !== activeGen || version !== activeQrVer) return;
+          clearTimeout(imageTimer);
+          qrImg.replaceWith(img);
+          qrImg = img;
+          qrWrap.classList.remove("hidden");
+          if (hasQR) return;
+          hasQR = true;
+          phase = "waiting";
+          startBtn.disabled = false;
+          startBtn.textContent = t("restart");
+          cancelBtn.style.display = "inline-block";
+          setStatus(t("waiting"), "");
+          scheduleStatusPoll(gen, 1500, 0);
+          scheduleQrPoll(gen, 1500, 0);
+        };
+        img.onerror = function () {
+          if (gen === activeGen && version === activeQrVer) failPolling(t("qrExpiredGone"), false);
+        };
+        clearTimeout(imageTimer);
+        imageTimer = setTimeout(img.onerror, 30000);
+        img.src = "./qr-image?flow=" + activeFlow + "&v=" + version;
+      }
+
+      function failPolling(msg, focusKey) {
+        stopActive(false);
+        phase = "error";
+        hasQR = false;
+        qrWrap.classList.add("hidden");
+        startBtn.disabled = false;
+        startBtn.textContent = t("retry");
+        setStatus(msg, "err");
+        if (focusKey) {
+          try { keyInput.focus(); } catch (e) {}
+        }
+      }
+
+      function scheduleStatusPoll(gen, delayMs, fails) {
         pollTimer = setTimeout(function () {
           if (gen !== activeGen || !activeState) return;
           var q = "?state=" + encodeURIComponent(activeState);
@@ -576,69 +687,135 @@ const loginPageHTML = `<!doctype html>
             : "../../../../v8/management/oauth/status" + q;
           mgmtFetch(primary)
             .then(function (r) {
-              if (r.status === 404 && activeApiVersion === "v8") {
+              if (gen === activeGen && r.status === 404 && activeApiVersion === "v8") {
                 activeApiVersion = "v0";
                 return mgmtFetch("../../../../v0/management/get-auth-status" + q);
               }
               return r;
             })
-            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (r) {
+              if (gen !== activeGen) return null;
+              if (r.status === 401 || r.status === 403 || r.status === 404 || r.status === 410) {
+                failPolling(t("pollAuthFailed"), r.status === 401 || r.status === 403);
+                return null;
+              }
+              if (!r.ok) {
+                var nextFails = fails + 1;
+                if (nextFails >= MAX_POLL_FAILS) {
+                  failPolling(t("pollNetworkFailed") + " (HTTP " + r.status + ")", false);
+                  return null;
+                }
+                scheduleStatusPoll(gen, 2000, nextFails);
+                return null;
+              }
+              return r.json().then(function (body) {
+                if (!body || typeof body.status !== "string") throw new Error("Invalid status");
+                return body;
+              });
+            })
             .then(function (d) {
-              if (gen !== activeGen) return;
-              var st = d && typeof d.status === "string" ? d.status.toLowerCase() : "wait";
+              if (!d || gen !== activeGen) return;
+              var st = d.status.toLowerCase();
               if (st === "ok" || st === "success") {
                 stopActive(false);
                 phase = "success";
                 qrWrap.classList.add("hidden");
-                setStatus(t("success"), "ok");
+                var acctName = String(d.nickname || d.name || d.label || d.account || "").trim();
+                var okMsg = acctName ? t("successNamed").replace("{name}", acctName) : t("success");
+                setStatus(okMsg, "ok");
+                notifyOpenerSuccess();
                 return;
               }
               if (st === "error" || st === "failed" || st === "failure") {
                 stopActive(false);
                 phase = "error";
+                hasQR = false;
                 qrWrap.classList.add("hidden");
-                var msg = (d && (d.message || d.error)) || "";
-                setStatus(msg ? (t("failed") + msg) : t("failed"), "err");
+                startBtn.textContent = t("retry");
+                setStatus(t("failed") + t("qrExpiredGone"), "err");
                 return;
               }
-              scheduleStatusPoll(gen, 2000);
+              if (st !== "wait" && st !== "pending") throw new Error("Invalid status");
+              scheduleStatusPoll(gen, 2000, 0);
             })
             .catch(function () {
-              if (gen === activeGen) scheduleStatusPoll(gen, 2500);
+              if (gen !== activeGen) return;
+              var nextFails = fails + 1;
+              if (nextFails >= MAX_POLL_FAILS) {
+                failPolling(t("pollNetworkFailed"), false);
+                return;
+              }
+              scheduleStatusPoll(gen, 2500, nextFails);
             });
         }, delayMs);
       }
 
-      function scheduleQrPoll(gen, delayMs) {
+      function scheduleQrPoll(gen, delayMs, fails) {
         qrTimer = setTimeout(function () {
           if (gen !== activeGen || !activeFlow) return;
-          fetch("./qr-status?flow=" + activeFlow, { cache: "no-store", credentials: "same-origin" })
-            .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (d) {
-              if (gen !== activeGen) return;
-              if (d) {
-                if (typeof d.qr_version === "number" && d.qr_version !== activeQrVer) {
-                  activeQrVer = d.qr_version;
-                  qrImg.src = "./qr-image?flow=" + activeFlow + "&v=" + activeQrVer;
-                }
-                if (d.status === "scanned") {
-                  setStatus(lang === "zh" ? (d.message || t("scanned")) : t("scanned"), "");
-                } else if (d.status === "pending" && d.message && lang === "zh") {
-                  setStatus(d.message, "");
-                }
+          fetch("./qr-status?flow=" + activeFlow, { cache: "no-store", credentials: "same-origin", redirect: "error", signal: AbortSignal.timeout(30000) })
+            .then(function (r) {
+              if (gen !== activeGen) return null;
+              if (r.status === 401 || r.status === 403 || r.status === 404 || r.status === 410) {
+                failPolling(t("qrExpiredGone"), r.status === 401 || r.status === 403);
+                return null;
               }
-              scheduleQrPoll(gen, 1500);
+              if (!r.ok) {
+                var nextFails = fails + 1;
+                if (nextFails >= MAX_POLL_FAILS) {
+                  failPolling(t("pollNetworkFailed") + " (HTTP " + r.status + ")", false);
+                  return null;
+                }
+                scheduleQrPoll(gen, 2000, nextFails);
+                return null;
+              }
+              return r.json().then(function (body) {
+                if (!body || typeof body.status !== "string") throw new Error("Invalid status");
+                return body;
+              });
+            })
+            .then(function (d) {
+              if (!d || gen !== activeGen) return;
+              if (d.status === "error") return failPolling(t("qrExpiredGone"), false);
+              if (d.status === "success") return; // CPA must confirm that the credential was saved.
+              if (d.status !== "pending" && d.status !== "scanned") throw new Error("Invalid QR status");
+              if (typeof d.qr_version === "number" && d.qr_version !== activeQrVer) {
+                activeQrVer = d.qr_version;
+                showQR(gen, activeQrVer);
+              }
+              if (d.status === "scanned") {
+                setStatus(lang === "zh" ? (d.message || t("scanned")) : t("scanned"), "");
+              } else if (d.status === "pending" && d.message && lang === "zh") {
+                setStatus(d.message, "");
+              }
+              scheduleQrPoll(gen, 1500, 0);
             })
             .catch(function () {
-              if (gen === activeGen) scheduleQrPoll(gen, 2000);
+              if (gen !== activeGen) return;
+              var nextFails = fails + 1;
+              if (nextFails >= MAX_POLL_FAILS) {
+                failPolling(t("pollNetworkFailed"), false);
+                return;
+              }
+              scheduleQrPoll(gen, 2000, nextFails);
             });
         }, delayMs);
       }
 
+      keyInput.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          startSignIn();
+        }
+      });
+      useKeyBtn.addEventListener("click", function () {
+        startSignIn();
+      });
       startBtn.addEventListener("click", startSignIn);
       cancelBtn.addEventListener("click", function () {
         stopActive(true);
         phase = "idle";
+        hasQR = false;
         qrWrap.classList.add("hidden");
         startBtn.disabled = false;
         startBtn.textContent = t("start");

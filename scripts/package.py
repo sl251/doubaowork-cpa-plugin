@@ -1,4 +1,4 @@
-"""Build an allow-listed, private, native archive from a clean checkout."""
+"""Build an allow-listed native archive from a clean checkout."""
 
 import hashlib
 import json
@@ -101,7 +101,7 @@ def package():
         "provider": "doubaowork",
         "version": version,
         "platform": f"{goos}/{arch}",
-        "repository": "https://github.com/bfSan/doubaowork-cpa-plugin",
+        "repository": "https://github.com/sl251/doubaowork-cpa-plugin",
         "commit": commit,
         "go": run("go", "env", "GOVERSION"),
         "sdk": run(
@@ -114,7 +114,7 @@ def package():
         ),
         "file": "doubaowork.so",
         "sha256": sha(data),
-        "private": True,
+        "private": False,
         "panel": "/v0/resource/plugins/doubaowork/panel",
         "conflicts": ["omc-doubaowork-oauth"],
     }

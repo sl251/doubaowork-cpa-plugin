@@ -56,7 +56,7 @@ func TestStrictStreamEndAndRedaction(t *testing.T) {
 		ok bool
 	}{{delta, false}, {delta + done, false}, {done, false}, {done + genEnd, false}, {delta + done + genEnd, true}, {done + delta + genEnd, true}, {delta + genEnd + genEnd, true}, {delta + "event: CHUNK_DELTA\ndata: {\n\n" + done + genEnd, false}} {
 		n := 0
-		resp, err := execute(chatFixture(t), fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		resp, err := execute(chatFixture(t), chatSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 			n++
 			b := inspectWire(t, req)
 			prefix := strings.TrimSuffix(nativeReply(b.Meta.Local, b.Messages[0].Local, 1, 2), genText+genEnd)
@@ -102,7 +102,7 @@ func TestReplyFinishIsIdempotent(t *testing.T) {
 func TestRejectConflictingEndTail(t *testing.T) {
 	for _, extra := range []string{`{"end_type":3,"conversation_id":"123"}`, `{"end_type":1,"section_id":"88"}`, `{"end_type":2,"text":"late"}`, `{"end_type":3,"error_code":710020202}`, `{"end_type":3,"tool_calls":[{}]}`, `{"end_type":3,"meta":{"user_type":2,"index_in_conv":99}}`, `{"end_type":4}`, `{}`} {
 		req := chatFixture(t)
-		_, err := execute(req, fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		_, err := execute(req, chatSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 			b := inspectWire(t, r)
 			sse := nativeReply(b.Meta.Local, b.Messages[0].Local, 1, 2) + "event: SSE_REPLY_END\ndata: " + extra + "\n\n"
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(sse)}, nil

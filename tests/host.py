@@ -243,6 +243,12 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if path.endswith("/brief_list"):
             self.server.catalogs += 1
             data = catalog()
+        elif path == "/alice/user/launch":
+            data = {
+                "assistant_bot_id": "7338286299411103781",
+                "country": "CN",
+                "config": {"web_id": "788764693394328"},
+            }
         elif path.endswith("/quota/summary/"):
             data = {
                 "quota_remaining_amount": "2048",
@@ -358,6 +364,11 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        if path.endswith("/brief_list"):
+            uid = self.headers["Cookie"].split(";")[0].removeprefix("sessionid=fixture-")
+            with self.server.catalog_ready:
+                self.server.catalog_users.add(uid)
+                self.server.catalog_ready.notify_all()
 
 
 @contextlib.contextmanager
@@ -391,6 +402,8 @@ def fixture(root):
     with http.server.ThreadingHTTPServer((HOST, 0), Fixture) as stub:
         stub.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         stub.tls.load_cert_chain(cert, key)
+        stub.catalog_ready = threading.Condition()
+        stub.catalog_users = set()
         stub.histories = set()
         stub.efforts = []
         stub.ark_key = secrets.token_hex(24)

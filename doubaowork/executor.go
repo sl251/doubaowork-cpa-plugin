@@ -24,13 +24,20 @@ var (
 	gates  = map[string]*credentialGate{}
 )
 
+func hostContextDone(callbackID string, call func(string, any, any) error) bool {
+	var out pluginapi.HostContextDoneResponse
+	err := call(pluginabi.MethodHostContextDone, pluginapi.HostContextDoneRequest{HostCallbackID: callbackID}, &out)
+	if err != nil {
+		return false
+	}
+	return out.Done
+}
+
 func acquire(id string, sender httpSender) (func(), error) {
 	var canceled func() bool
 	if host, ok := sender.(cpaSender); ok && host.callbackID != "" {
 		canceled = func() bool {
-			var out pluginapi.HostContextDoneResponse
-			err := hostRPC(pluginabi.MethodHostContextDone, pluginapi.HostContextDoneRequest{HostCallbackID: host.callbackID}, &out)
-			return err != nil || out.Done
+			return hostContextDone(host.callbackID, hostRPC)
 		}
 	}
 	return acquireSlot(id, time.Duration(getConfig().QueueTimeoutSec)*time.Second, canceled)
@@ -214,7 +221,9 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 		return pluginapi.ExecutorResponse{}, err
 	}
 	defer release()
-	ensureWebSession(sender, plan.Credential, nowFunc())
+	if err := ensureWebSession(sender, plan.Credential, nowFunc()); err != nil {
+		return pluginapi.ExecutorResponse{}, err
+	}
 	httpReq, err := plan.httpRequest()
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
@@ -450,7 +459,10 @@ func executeStreamWithOutput(req pluginapi.ExecutorRequest, callbackID, streamID
 	if err != nil {
 		return nil, err
 	}
-	ensureWebSession(sender, plan.Credential, nowFunc())
+	if err := ensureWebSession(sender, plan.Credential, nowFunc()); err != nil {
+		release()
+		return nil, err
+	}
 	response, err := openHTTPStream(plan, callbackID)
 	if err != nil {
 		release()

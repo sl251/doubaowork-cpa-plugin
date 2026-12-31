@@ -537,8 +537,18 @@ func finalizeQRLogin(sender httpSender, flow *qrLoginFlow, redirectURL string, n
 		if exp := earliestSessionExpiry(c.Cookies); exp > 0 {
 			c.SessionExpires = exp
 		}
+	} else if launchBlocked(err) {
+		return credential{}, err
 	}
 	return c, nil
+}
+
+func launchBlocked(err error) bool {
+	switch statusOf(err) {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return false
 }
 
 func isSafeDoubaoURL(raw string) bool {
@@ -900,6 +910,17 @@ func fetchLaunchInfo(sender httpSender, c credential, now time.Time) (launchInfo
 	}
 	absorbWebSessionHeaders(c.UID, resp.Headers)
 	cookies := mergeCookies(c.Cookies, parseSetCookieHeaders(resp.Headers, endpoint, now), now)
+	updated := c
+	updated.Cookies = cookies
+	cookies = updated.effectiveWebCookies(now)
+	// Launch is optional for transient failures, but an explicit account block
+	// must stop login, refresh and inference before any further requests.
+	f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
+	switch f.Status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		observeFailure(c.UID, f.Status, f.RetryAfter)
+		return launchInfo{}, cookies, decisionError(f)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return launchInfo{}, cookies, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -916,8 +937,8 @@ func fetchLaunchInfo(sender httpSender, c credential, now time.Time) (launchInfo
 	if json.Unmarshal(resp.Body, &parsed) != nil {
 		return launchInfo{}, cookies, errors.New("invalid launch response")
 	}
-	if parsed.Code == 710012000 || parsed.Code == 710012001 {
-		return launchInfo{}, cookies, signInExpired()
+	if parsed.Code != 0 {
+		return launchInfo{}, cookies, decisionError(f)
 	}
 	info := launchInfo{
 		BotID:   strings.TrimSpace(parsed.Data.AssistantBotID),
@@ -1023,6 +1044,9 @@ func refreshCredential(req pluginapi.AuthRefreshRequest, sender httpSender) (plu
 }
 
 func buildRefreshResponse(req pluginapi.AuthRefreshRequest, refreshed credential) pluginapi.AuthRefreshResponse {
+	if prev, err := readCredential(req.StorageJSON); err == nil {
+		refreshed = preserveBrowserIdentity(prev, refreshed, nowFunc())
+	}
 	raw, _ := json.Marshal(refreshed)
 	var merged map[string]json.RawMessage
 	_ = json.Unmarshal(req.StorageJSON, &merged)
@@ -1077,6 +1101,8 @@ func renewOnce(sender httpSender, c credential) (credential, error) {
 			c.BotID = firstNonEmpty(launch.BotID, c.BotID, defaultBotID)
 			c.Country = firstNonEmpty(launch.Country, c.Country, "CN")
 			c.WebID = firstNonEmpty(launch.WebID, c.WebID, c.DeviceID)
+		} else if launchBlocked(err) {
+			return credential{}, err
 		}
 	}
 	c.TTWid = firstNonEmpty(findCookie(c.Cookies, "ttwid"), c.TTWid)

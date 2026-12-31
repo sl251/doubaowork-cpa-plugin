@@ -283,7 +283,7 @@ def build_mac_plugin(root):
     lib = root / "doubaowork-native.dylib"
     env = dict(
         os.environ,
-        GOMODCACHE=os.environ.get("GOMODCACHE", "/Users/bofeng/go/pkg/mod"),
+        GOMODCACHE=os.environ.get("GOMODCACHE", str(Path.home() / "go/pkg/mod")),
         GOWORK="off",
         GOENV="off",
         GOPROXY="off",

@@ -24,7 +24,10 @@ func TestRegistrationContract(t *testing.T) {
 	if metadata["Version"] != pluginVersion {
 		t.Fatalf("version = %v, want %v", metadata["Version"], pluginVersion)
 	}
-	if metadata["GitHubRepository"] != "https://github.com/bfSan/doubaowork-cpa-plugin" {
+	if metadata["Author"] != "sl251 (fork of bfSan; OMC compatibility: Nolan Teh)" {
+		t.Fatalf("author = %v", metadata["Author"])
+	}
+	if metadata["GitHubRepository"] != "https://github.com/sl251/doubaowork-cpa-plugin" {
 		t.Fatalf("repository = %v", metadata["GitHubRepository"])
 	}
 	if metadata["Logo"] != publicAssetBaseURL+pluginLogo {

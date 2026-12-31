@@ -38,7 +38,9 @@ def run(exe, library, root):
                     imported = lab.api(host["BASE"] + "import", {"records": [
                         fixture["account"]("beta"), fixture["account"]("gamma")]})
                     assert imported["added"] == 2, imported
+                    fixture["wait_for_catalogs"](stub)
                 with lab.restart():
+                    fixture["wait_for_catalogs"](stub)
                     assert len(list((scenario / "terminal/auths").glob("*.json"))) == 3
                     code, raw = lab.call(host["CHAT"], {"model": host["MODEL"],
                         "messages": [fixture["user"](text)], "stream": stream}, session="terminal")

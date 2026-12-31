@@ -197,8 +197,11 @@ func mergeCookies(existing, updates []cookieRecord, now time.Time) []cookieRecor
 func cookieDomainMatches(cookieDomain, reqHost string) bool {
 	cd := strings.ToLower(strings.TrimSpace(cookieDomain))
 	rh := strings.ToLower(strings.TrimSpace(reqHost))
-	if cd == "" || rh == "" {
-		return true
+	if rh == "" {
+		return false
+	}
+	if cd == "" {
+		return rh == "doubao.com" || rh == "www.doubao.com"
 	}
 	if strings.HasPrefix(cd, ".") {
 		bare := cd[1:]

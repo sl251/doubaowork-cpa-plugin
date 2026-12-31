@@ -26,6 +26,7 @@ func testStore(t *testing.T) string {
 		accountsRuntime.byKey = map[string]accountObservation{}
 		accountsRuntime.Unlock()
 		clearModelCache()
+		resetWebSessions()
 	}
 	clear()
 	t.Cleanup(func() { stopWorker(); clear(); _ = configure(nil) })
@@ -521,6 +522,21 @@ func TestResourceAndReadOnlyGuards(t *testing.T) {
 	for _, action := range []string{"auth.refresh", "auth.login.start", "auth.login.poll"} {
 		if _, err := handleMethod(action, nil); statusOf(err) != 403 {
 			t.Fatal("read-only upstream mutation allowed")
+		}
+	}
+	loginResp, err := handleManagementResource(pluginapi.ManagementRequest{Method: "GET", Path: resourcePrefix + "/login"})
+	if err != nil || loginResp.StatusCode != 200 {
+		t.Fatalf("login resource: status=%d err=%v", loginResp.StatusCode, err)
+	}
+	loginBody := string(loginResp.Body)
+	for _, banned := range []string{"localStorage", "sessionStorage", "innerHTML"} {
+		if strings.Contains(loginBody, banned) {
+			t.Fatalf("unsafe login frontend token %q", banned)
+		}
+	}
+	for _, required := range []string{`type="password"`, "replaceState", "postMessage", "pollAuthFailed", "qrExpiredGone", "MAX_POLL_FAILS"} {
+		if !strings.Contains(loginBody, required) {
+			t.Fatalf("login page missing %q", required)
 		}
 	}
 }

@@ -124,7 +124,7 @@ func TestDoubaoSSEParser(t *testing.T) {
 
 func TestExecuteBufferedWork(t *testing.T) {
 	req := chatFixture(t)
-	resp, err := execute(req, fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	resp, err := execute(req, chatSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		b := inspectWire(t, r)
 		reply := strings.Replace(nativeReply(b.Meta.Local, b.Messages[0].Local, 1, 2), "answer", "PONG", 1)
 		return pluginapi.HTTPResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, Body: []byte(reply)}, nil
@@ -197,7 +197,7 @@ func TestExecuteStreamingWithoutCleanup(t *testing.T) {
 	output.close = func(id, msg string) { closedDone <- msg }
 	output.closeErr = func(id, msg string, err error) { closedDone <- msg }
 
-	sender := fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	sender := chatSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		t.Error("unexpected second HTTP call")
 		return pluginapi.HTTPResponse{}, errors.New("unexpected request")
 	})

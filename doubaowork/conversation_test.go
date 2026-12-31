@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -53,6 +54,18 @@ type workWire struct {
 	} `json:"messages"`
 }
 
+func chatSender(fn func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)) fakeSender {
+	return func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if u, err := url.Parse(r.URL); err == nil && r.Method == http.MethodPost && u.Scheme+"://"+u.Host+u.Path == webHost+userLaunchPath {
+			return pluginapi.HTTPResponse{
+				StatusCode: 200,
+				Body:       []byte(`{"code":0,"data":{"assistant_bot_id":"` + defaultBotID + `","country":"CN","config":{"web_id":"788764693394328"}}}`),
+			}, nil
+		}
+		return fn(r)
+	}
+}
+
 func inspectWire(t *testing.T, r pluginapi.HTTPRequest) workWire {
 	t.Helper()
 	var b workWire
@@ -76,7 +89,7 @@ func TestCreateOnceAndResumeFromAssistant(t *testing.T) {
 	req := chatFixture(t)
 	var calls int
 	var previous string
-	sender := fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	sender := chatSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		b := inspectWire(t, r)
 		calls++
 		if len(b.Messages) != 1 || b.Messages[0].Local == previous || b.Option["message_storage_type"] != 0.0 || b.Option["history_messages"] != nil || b.Option["conversation_init_option"].(map[string]any)["need_ack_conversation"] != true {
@@ -154,7 +167,7 @@ func TestWorkFailsClosed(t *testing.T) {
 func TestLiteralCloudTurn(t *testing.T) {
 	req := chatFixture(t)
 	req.Payload = []byte(`{"store":true,"conversation_id":"forged-id","tools":[` + weatherTool + `],"tool_choice":"none","client_meta":{"local_permissions":["forged-id"]},"option":{"general_task_param":{"runtime_type":2}},"messages":[{"role":"user","content":" literal {json} "}]}`)
-	_, err := execute(req, fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	_, err := execute(req, chatSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		b := inspectWire(t, r)
 		task, _ := json.Marshal(b.Option["general_task_param"])
 		if string(task) != `{"agent_task_param":{"runtime_type":1},"runtime_type":1}` || b.Meta.ID != "" || b.Messages[0].Blocks[0].Content.Text.Value != " literal {json} " {
@@ -176,7 +189,7 @@ func TestDeviceEventInvalidatesTurn(t *testing.T) {
 	for _, name := range []string{"DOWNLINK_CMD", "COMMAND", "TOOL_CALL", "AGENT_TOOL_CALL", "AGENT_CMD_CALL"} {
 		req := chatFixture(t)
 		calls := 0
-		sender := fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		sender := chatSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 			b := inspectWire(t, r)
 			calls++
 			reply := strings.Replace(nativeReply(b.Meta.Local, b.Messages[0].Local, 1, 2), genEnd, "event: "+name+"\ndata: {}\n\n"+genEnd, 1)
@@ -196,7 +209,7 @@ func TestNoFallbackOnAmbiguousReply(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			req := chatFixture(t)
 			calls := 0
-			sender := fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			sender := chatSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 				calls++
 				b := inspectWire(t, r)
 				query := b.Messages[0].Local

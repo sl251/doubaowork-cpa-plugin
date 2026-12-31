@@ -148,8 +148,13 @@ const system = {
 };
 const host = new Element("html");
 const frame = { document: { documentElement: host } };
+const listeners = {};
 const win = {
   parent: frame,
+  location: { origin: "http://127.0.0.1:8317" },
+  addEventListener(name, fn) {
+    listeners[name] = fn;
+  },
   matchMedia: () => system,
   scrollY: 123,
   scrollTo(x, y) {
@@ -569,7 +574,26 @@ await load([{ ...solo, usage: { monthly: month } }]);
 assert.equal(meters(summary)[0].value, 0.25);
 assert.match(summary.text(), /未返回/);
 assert.ok(manage.flat().some((e) => e.type === "file"));
-assert.ok(manage.flat().some((e) => e.href === "./login"));
+const popup = {};
+let opened;
+win.open = (url, target) => {
+  assert.equal(target, "_blank");
+  opened = url;
+  return popup;
+};
+assert.ok(!manage.flat().some((e) => e.href?.includes("mkey")));
+manage.button("扫码登录").onclick();
+assert.equal(opened, "./login#mkey=example");
+const beforeMsg = calls.length;
+const success = { origin: win.location.origin, source: popup, data: { type: "doubaowork-login-success" } };
+listeners.message({ ...success, origin: "https://evil.example" });
+listeners.message({ ...success, source: {} });
+listeners.message({ ...success, data: { type: "delete" } });
+assert.equal(calls.length, beforeMsg, "ignore wrong origin, window or type");
+listeners.message(success);
+listeners.message(success);
+await settle();
+assert.deepEqual(calls.slice(beforeMsg), [{ op: "snapshot", body: undefined }], "same-origin login success refreshes snapshot");
 await load([{ ...solo, usage: { ...account.usage, quota_stale: true } }]);
 assert.match(summary.text(), /上次余额 140/);
 assert.equal(meters(summary).length, 0);
@@ -648,3 +672,101 @@ assert.ok(!html.includes("localStorage") && !html.includes("innerHTML"));
 console.log(
   "PASS: host/OS theme, solo and multi, quota windows, filters, consent, rename, effort, model details and order, read-only and feedback",
 );
+
+// Run the actual embedded login script, with independent QR and OAuth timers.
+const loginSource = readFileSync(new URL("../doubaowork/resources.go", import.meta.url), "utf8")
+  .split("const loginPageHTML = ")[1].split("<script>")[1].split("</script>")[0];
+const flush = () => new Promise(setImmediate);
+const flow = "a".repeat(32);
+function loginPage() {
+  const els = {}, timers = new Map(), requests = [], posts = [];
+  let nextID = 0;
+  class LoginElement extends Element {
+    style = {};
+    classList = { add() {}, remove() {} };
+    addEventListener(k, f) { this[k] = f; }
+    replaceWith(img) { els.qrImg = img; }
+  }
+  const url = new URL("https://example.test/cpa/v0/resource/plugins/doubaowork/login#mkey=a%26%2B%23");
+  const win = {
+    location: url, addEventListener() {},
+    history: { replaceState(_state, _title, clean) { url.href = clean; } },
+    opener: { postMessage(data, origin) { posts.push([JSON.stringify(data), origin]); } },
+  };
+  const page = {
+    els, requests, posts, timers,
+    status: { status: "wait" }, qr: { status: "pending", qr_version: 1 },
+    start: { url: "./qr?flow=" + flow, state: "test" },
+    async tick() {
+      for (const [id, {f, ms}] of [...timers]) if (ms < 30000 && timers.delete(id)) f();
+      await flush();
+    },
+  };
+  vm.runInNewContext(loginSource, {
+    window: win, navigator: { language: "zh" }, URL, URLSearchParams, AbortSignal,
+    Image: class extends LoginElement { constructor() { super("img"); page.img = this; } },
+    document: {
+      documentElement: new LoginElement("html"),
+      getElementById(id) { return (els[id] ??= new LoginElement(id)); },
+    },
+    setTimeout(f, ms) { timers.set(++nextID, {f, ms}); return nextID; },
+    clearTimeout(id) { timers.delete(id); },
+    async fetch(path, opts) {
+      requests.push([path, opts]);
+      const data = path.includes("qr-status") ? page.qr : path.includes("status") ? page.status : page.start;
+      const status = typeof data === "number" ? data : 200;
+      return { ok: status === 200, status, json: async () => data };
+    },
+  });
+  assert.equal(url.hash, "");
+  assert.equal(els.keyInput.value, "");
+  assert.equal(requests.length, 0);
+  return page;
+}
+const page = loginPage();
+page.start = null;
+page.els.startBtn.click();
+await flush();
+assert.equal(page.requests[0][1].headers.Authorization, "Bearer a&+#");
+assert.equal(page.els.startBtn.textContent, "重试获取二维码");
+assert.equal(page.els.startBtn.disabled, false);
+page.start = { url: "./qr?flow=" + flow, state: "test" };
+page.els.keyInput.value = "manual";
+page.els.useKeyBtn.click();
+await flush();
+assert.equal(page.requests.at(-1)[1].headers.Authorization, "Bearer manual");
+assert.equal(page.els.keyInput.value, "");
+assert.equal(page.els.startBtn.textContent, "生成登录二维码");
+page.img.onload();
+assert.equal(page.els.startBtn.textContent, "重新生成二维码");
+page.qr.qr_version = 2;
+await page.tick();
+assert.equal(page.img.src, "./qr-image?flow=" + flow + "&v=2");
+page.img.onload();
+page.status = { status: "ok", nickname: "<img onerror=bad>" };
+await page.tick();
+assert.match(page.els.status.textContent, /<img onerror=bad>/);
+assert.deepEqual(page.posts, [[JSON.stringify(success.data), "https://example.test"]]);
+assert.equal(page.timers.size, 0);
+for (const [path, opts] of page.requests) {
+  assert.doesNotMatch(path, /mkey|manual|a%26/);
+  if (path.startsWith("./qr-")) assert.equal(opts.headers?.Authorization, undefined);
+}
+for (const channel of ["qr", "status"]) {
+  for (const failure of [401, 403, 404, 410, 500, null, {}]) {
+    const p = loginPage();
+    p.els.startBtn.click();
+    await flush();
+    p.img.onload();
+    p[channel] = failure;
+    const retries = [401, 403, 404, 410].includes(failure) ? 1 : 5;
+    for (let i = 0; i < retries; i++) {
+      assert.ok(p.timers.size);
+      await p.tick();
+    }
+    assert.equal(p.timers.size, 0);
+    assert.equal(p.els.status.className, "status err");
+    assert.equal(p.posts.length, 0);
+  }
+}
+console.log("PASS: login hash, manual key, QR image and rotation, bounded polling, same-origin notification");

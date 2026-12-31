@@ -102,8 +102,19 @@ func prepareImages(payload []byte, c credential, sender httpSender) ([]vision.Up
 	if err != nil {
 		return nil, pluginabi.NewError("invalid_image", "invalid or unsafe image input", 400)
 	}
+	now := nowFunc()
 	client := &http.Client{Transport: attachmentTransport{sender}, Timeout: 45 * time.Second}
-	opt := vision.UploadOptions{BaseURL: webHost, RawQuery: c.webQueryParams().Encode(), Cookie: cookieHeaderFor(c.Cookies, webHost+"/", nowFunc()), CSRFToken: c.csrfToken(), UserAgent: webUserAgent}
+	cookies := c.effectiveWebCookies(now)
+	q := c.webQueryWithToken(findCookie(cookies, "msToken"))
+	opt := vision.UploadOptions{
+		BaseURL:   webHost,
+		RawQuery:  q.Encode(),
+		Cookie:    cookieHeaderFor(cookies, webHost+"/", now),
+		CSRFToken: c.csrfToken(),
+		UserAgent: c.effectiveWebUserAgent(),
+		SecChUA:   c.effectiveWebSecChUA(),
+		FlowTrace: newFlowTrace,
+	}
 	var out []vision.UploadedImage
 	for _, img := range inputs {
 		uploaded, err := vision.UploadImage(context.Background(), client, client, opt, img)

@@ -76,8 +76,8 @@ func registration() any {
 		"metadata": pluginapi.Metadata{
 			Name:             "Doubao Work",
 			Version:          pluginVersion,
-			Author:           "bfSan (OMC compatibility: Nolan Teh)",
-			GitHubRepository: "https://github.com/bfSan/doubaowork-cpa-plugin",
+			Author:           "sl251 (fork of bfSan; OMC compatibility: Nolan Teh)",
+			GitHubRepository: "https://github.com/sl251/doubaowork-cpa-plugin",
 			Logo:             resourceAssetURL(pluginLogo),
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "state_dir", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Absolute path to a private 0700 directory for settings, receipts and optional conversation state."},

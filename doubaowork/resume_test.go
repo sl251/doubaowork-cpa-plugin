@@ -53,7 +53,7 @@ func TestResumeSevenDays(t *testing.T) {
 	t.Cleanup(func() { nowFunc = time.Now })
 	r, cfg := resumeFixture(t)
 	calls := 0
-	sender := fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	sender := chatSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		b := inspectWire(t, req)
 		calls++
 		if len(b.Messages) != 1 || b.Option["need_create_conversation"] != (calls == 1) {
@@ -231,7 +231,7 @@ func TestResumeRejectsDuplicateUpstream(t *testing.T) {
 	savedTurn(t, r, "38000000000000001")
 	restartChat(t, cfg)
 	r.Headers.Set("X-Session-Id", "distinct")
-	_, err := execute(r, fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	_, err := execute(r, chatSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		b := inspectWire(t, req)
 		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(nativeReply(b.Meta.Local, b.Messages[0].Local, 1, 2))}, nil
 	}))
@@ -359,7 +359,7 @@ func TestResumeFailedCommit(t *testing.T) {
 	r.Payload = []byte(secondTurn)
 	v := conversations.vault
 	calls := 0
-	_, err := execute(r, fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	_, err := execute(r, chatSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		calls++
 		wire := inspectWire(t, req)
 		if err := v.root.Chmod(stateFile, 0644); err != nil {

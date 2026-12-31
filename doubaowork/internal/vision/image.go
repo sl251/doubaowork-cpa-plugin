@@ -453,6 +453,8 @@ type UploadOptions struct {
 	Cookie    string
 	CSRFToken string
 	UserAgent string
+	SecChUA   string
+	FlowTrace func() string
 }
 
 type imagexCredentials struct {
@@ -631,6 +633,12 @@ func UploadImage(ctx context.Context, apiClient, storageClient *http.Client, opt
 		req.Header.Set("agw-js-conv", "str")
 		if opt.UserAgent != "" {
 			req.Header.Set("User-Agent", opt.UserAgent)
+		}
+		if opt.FlowTrace != nil {
+			req.Header.Set("X-Flow-Trace", opt.FlowTrace())
+		}
+		if opt.SecChUA != "" {
+			req.Header.Set("Sec-Ch-Ua", opt.SecChUA)
 		}
 		if opt.Cookie != "" {
 			req.Header.Set("Cookie", opt.Cookie)

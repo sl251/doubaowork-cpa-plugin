@@ -2036,6 +2036,9 @@ func (p *nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, [
 		return nil, nil, sysDigest, err
 	}
 
+	if err := ensureWebSession(sender, p.Credential, nowFunc()); err != nil {
+		return nil, nil, sysDigest, err
+	}
 	connectorID := ""
 	if len(p.Chat.ToolDefs) > 0 {
 		var err error
@@ -2053,7 +2056,6 @@ func (p *nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, [
 			return nil, nil, sysDigest, err
 		}
 	}
-	ensureWebSession(sender, p.Credential, nowFunc())
 	p.connector, p.images = connectorID, images
 	s, err := p.startTurn(false)
 	if err != nil {

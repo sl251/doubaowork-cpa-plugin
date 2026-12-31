@@ -19,6 +19,14 @@ TOOLS = [{"type": "function", "function": {k: v for k, v in t.items() if k != "t
 USERS = {"alpha", "beta", "gamma"}
 
 
+def wait_for_catalogs(stub):
+    # Lab.restart sees the first ready model. Wait for all three distinct
+    # accounts before stopping CPA or asserting multi-account routing.
+    with stub.catalog_ready:
+        assert stub.catalog_ready.wait_for(lambda: stub.catalog_users == USERS, timeout=8), stub.catalog_users
+        stub.catalog_users.clear()
+
+
 class Lab(host["Lab"]):
     affinity = True
     positive_retries = False
@@ -236,9 +244,7 @@ def run(exe, library, root):
         with lab.start("sticky", host["NEW"], library, extra=extra):
             imported = lab.api(host["BASE"] + "import", {"records": [account("beta"), account("gamma")]})
             assert imported["added"] == 2, imported
-            until = time.monotonic() + 8
-            while stub.catalogs < 3 and time.monotonic() < until:
-                time.sleep(.1)
+            wait_for_catalogs(stub)
             files = list((root / "sticky/auths").glob("*.json"))
             assert len(files) == 3
             for f in files:
@@ -251,9 +257,7 @@ def run(exe, library, root):
         histories = {}
         owners = {}
         with lab.restart():
-            until = time.monotonic() + 8
-            while stub.catalogs < 6 and time.monotonic() < until:
-                time.sleep(.1)
+            wait_for_catalogs(stub)
             for i, sid in enumerate(ids):
                 history = [user("identical greeting")]
                 history.append(ask(lab, sid, history, stream=i == 1))

@@ -133,10 +133,13 @@ func TestStartAndPollQRLoginLifecycle(t *testing.T) {
 			})
 			return pluginapi.HTTPResponse{
 				StatusCode: 200,
-				Headers:    http.Header{"Set-Cookie": {"passport_csrf_token=csrf-123; Domain=.doubao.com; Path=/"}},
+				Headers:    http.Header{"Set-Cookie": {"passport_csrf_token=csrf-123; Path=/; Secure"}},
 				Body:       body,
 			}, nil
 		case strings.Contains(req.URL, passportCheckQRPath):
+			if !strings.Contains(req.Headers.Get("Cookie"), "passport_csrf_token=csrf-123") || !strings.Contains(req.Headers.Get("Cookie"), "ttwid=1%7Cmock-ttwid") {
+				t.Error("missing Passport host-only CSRF or shared ttwid cookie")
+			}
 			if req.Headers.Get("x-tt-passport-csrf-token") != "csrf-123" {
 				t.Errorf("csrf header = %q, want csrf-123", req.Headers.Get("x-tt-passport-csrf-token"))
 			}
@@ -169,6 +172,9 @@ func TestStartAndPollQRLoginLifecycle(t *testing.T) {
 				Body:       []byte(`{"message":"success","data":{"user_id_str":"807479124698004","screen_name":"DoubaoUser","is_visitor_account":false}}`),
 			}, nil
 		case strings.Contains(req.URL, userLaunchPath):
+			if strings.Contains(req.Headers.Get("Cookie"), "passport_csrf_token=") {
+				t.Error("Passport host-only cookie leaked to web host")
+			}
 			return pluginapi.HTTPResponse{
 				StatusCode: 200,
 				Body:       []byte(`{"code":0,"data":{"assistant_bot_id":"7338286299411103781","country":"CN","config":{"web_id":"788764693394328"}}}`),

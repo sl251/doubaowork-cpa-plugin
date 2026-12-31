@@ -165,7 +165,16 @@ func (c credential) csrfToken() string {
 }
 
 func (c credential) sVWebID() string {
-	return findCookie(c.Cookies, "s_v_web_id")
+	return webFingerprint(c.Cookies, nowFunc()).Value
+}
+
+func webFingerprint(cookies []cookieRecord, now time.Time) cookieRecord {
+	for _, rec := range cookies {
+		if rec.Name == "s_v_web_id" && !cookieExpired(rec, now) && strings.TrimSpace(rec.Value) != "" && cookieDomainMatches(rec.Domain, "www.doubao.com") {
+			return rec
+		}
+	}
+	return cookieRecord{}
 }
 
 func (c credential) sessionExpiry() time.Time {
@@ -180,7 +189,8 @@ func (c credential) sessionExpiry() time.Time {
 }
 
 type webSessionState struct {
-	msToken          string
+	msToken          cookieRecord
+	launchDone       chan struct{}
 	msTokenUpdatedAt time.Time
 	liveWebID        string
 	launchCheckedAt  time.Time
@@ -215,19 +225,24 @@ func absorbWebSessionHeaders(uid string, headers http.Header) {
 	if uid == "" || headers == nil {
 		return
 	}
-	ms := headerValueFold(headers, "x-ms-token")
-	if ms == "" {
-		for _, rec := range parseSetCookieHeaders(headers, webHost+"/", nowFunc()) {
-			if rec.Name == "msToken" && strings.TrimSpace(rec.Value) != "" {
-				ms = strings.TrimSpace(rec.Value)
+	now := nowFunc()
+	updates := parseSetCookieHeaders(headers, webHost+"/", now)
+	ms := selectMSToken(mergeCookies(nil, updates, now), now)
+	if v := headerValueFold(headers, "x-ms-token"); v != "" {
+		ms = cookieRecord{Name: "msToken", Value: v}
+	} else if ms.Value == "" {
+		// An explicit deletion must also invalidate the rolling token.
+		deleted := false
+		for _, rec := range updates {
+			if rec.Name == "msToken" {
+				deleted = true
 				break
 			}
 		}
+		if !deleted {
+			return
+		}
 	}
-	if ms == "" {
-		return
-	}
-	now := nowFunc()
 	webSessionMu.Lock()
 	st := webSessions[uid]
 	st.msToken = ms
@@ -254,28 +269,43 @@ func recordLiveWebID(uid, webID string) {
 // ensureWebSession bootstraps a browser-verified web session via read-only
 // /alice/user/launch so the request carries the live config.web_id and a fresh
 // rolling x-ms-token in both URL query and Cookie header.
-func ensureWebSession(sender httpSender, c credential, now time.Time) {
+func ensureWebSession(sender httpSender, c credential, now time.Time) error {
 	uid := strings.TrimSpace(c.UID)
-	if sender == nil || uid == "" || c.sVWebID() == "" {
-		return
-	}
-	webSessionMu.RLock()
-	st := webSessions[uid]
-	webSessionMu.RUnlock()
-	hasFreshToken := st.msToken != "" && (st.msTokenUpdatedAt.IsZero() || now.Sub(st.msTokenUpdatedAt) < msTokenRefreshTTL)
-	if hasFreshToken && st.liveWebID != "" {
-		return
-	}
-	if !st.launchCheckedAt.IsZero() && now.Sub(st.launchCheckedAt) < launchRetryBackoff {
-		return
+	if sender == nil || uid == "" {
+		return nil
 	}
 	webSessionMu.Lock()
-	st = webSessions[uid]
+	st := webSessions[uid]
+	if st.launchDone != nil {
+		webSessionMu.Unlock()
+		<-st.launchDone
+		return guardSession(c)
+	}
+	fresh := st.msToken.Value != "" && !cookieExpired(st.msToken, now) && now.Sub(st.msTokenUpdatedAt) < msTokenRefreshTTL
+	if (fresh && st.liveWebID != "") || (!st.launchCheckedAt.IsZero() && now.Sub(st.launchCheckedAt) < launchRetryBackoff) {
+		webSessionMu.Unlock()
+		return guardSession(c)
+	}
+	done := make(chan struct{})
+	st.launchDone = done
 	st.launchCheckedAt = now
 	webSessions[uid] = st
 	webSessionMu.Unlock()
 
-	_, _, _ = fetchLaunchInfo(sender, c, now)
+	defer func() {
+		webSessionMu.Lock()
+		if current := webSessions[uid]; current.launchDone == done {
+			current.launchDone = nil
+			webSessions[uid] = current
+		}
+		close(done)
+		webSessionMu.Unlock()
+	}()
+	_, _, err := fetchLaunchInfo(sender, c, now)
+	if launchBlocked(err) {
+		return err
+	}
+	return guardSession(c)
 }
 
 func newFlowTrace() string {
@@ -295,15 +325,76 @@ func (c credential) effectiveLiveWebID() string {
 }
 
 func (c credential) effectiveMSToken() string {
-	if uid := strings.TrimSpace(c.UID); uid != "" {
-		webSessionMu.RLock()
-		ms := webSessions[uid].msToken
-		webSessionMu.RUnlock()
-		if ms != "" {
-			return ms
+	return c.webToken(nowFunc()).Value
+}
+
+func (c credential) webToken(now time.Time) cookieRecord {
+	webSessionMu.RLock()
+	ms := webSessions[strings.TrimSpace(c.UID)].msToken
+	webSessionMu.RUnlock()
+	if ms.Value != "" && !cookieExpired(ms, now) {
+		return ms
+	}
+	return selectMSToken(c.Cookies, now)
+}
+
+func selectMSToken(cookies []cookieRecord, now time.Time) cookieRecord {
+	var best cookieRecord
+	rank := 4
+	for _, rec := range cookies {
+		if rec.Name != "msToken" || cookieExpired(rec, now) {
+			continue
+		}
+		rec.Value = strings.TrimSpace(rec.Value)
+		if rec.Value == "" {
+			continue
+		}
+		priority := 2
+		switch strings.ToLower(strings.TrimSpace(rec.Domain)) {
+		case ".www.doubao.com", "www.doubao.com":
+			priority = 0
+		case ".doubao.com":
+			priority = 1
+		case "":
+			priority = 3
+		}
+		if priority < rank {
+			best, rank = rec, priority
 		}
 	}
-	return findCookie(c.Cookies, "msToken")
+	return best
+}
+
+func replaceMSTokenCookies(cookies []cookieRecord, ms cookieRecord, now time.Time) []cookieRecord {
+	filtered := make([]cookieRecord, 0, len(cookies)+1)
+	for _, rec := range cookies {
+		if rec.Name != "msToken" && !cookieExpired(rec, now) {
+			filtered = append(filtered, rec)
+		}
+	}
+	if ms.Value != "" {
+		filtered = append(filtered, cookieRecord{Name: "msToken", Value: ms.Value, Expires: ms.Expires, Domain: ".doubao.com", Path: "/", Secure: true})
+	}
+	return filtered
+}
+
+func preserveBrowserIdentity(prev, next credential, now time.Time) credential {
+	if prev.UID == "" || prev.UID != next.UID {
+		return next
+	}
+	if strings.TrimSpace(next.UserAgent) == "" {
+		next.UserAgent = prev.UserAgent
+	}
+	if strings.TrimSpace(next.SecChUA) == "" {
+		next.SecChUA = prev.SecChUA
+	}
+	next.Cookies = mergeCookies(next.Cookies, nil, now)
+	if webFingerprint(next.Cookies, now).Value == "" {
+		if sv := webFingerprint(prev.Cookies, now); sv.Value != "" {
+			next.Cookies = mergeCookies(next.Cookies, []cookieRecord{sv}, now)
+		}
+	}
+	return next
 }
 
 func (c credential) effectiveWebUserAgent() string {
@@ -321,20 +412,14 @@ func (c credential) effectiveWebSecChUA() string {
 }
 
 func (c credential) effectiveWebCookies(now time.Time) []cookieRecord {
-	ms := c.effectiveMSToken()
-	if ms == "" {
-		return c.Cookies
-	}
-	return mergeCookies(c.Cookies, []cookieRecord{{
-		Name:   "msToken",
-		Value:  ms,
-		Domain: ".doubao.com",
-		Path:   "/",
-		Secure: true,
-	}}, now)
+	return replaceMSTokenCookies(c.Cookies, c.webToken(now), now)
 }
 
 func (c credential) webQueryParams() url.Values {
+	return c.webQueryWithToken(c.effectiveMSToken())
+}
+
+func (c credential) webQueryWithToken(ms string) url.Values {
 	webID := c.effectiveLiveWebID()
 	region := firstNonEmpty(c.Country, "CN")
 	q := url.Values{
@@ -362,7 +447,7 @@ func (c credential) webQueryParams() url.Values {
 	if fp := c.sVWebID(); fp != "" {
 		q.Set("fp", fp)
 	}
-	if ms := c.effectiveMSToken(); ms != "" {
+	if ms != "" {
 		q.Set("msToken", ms)
 	}
 	return q
@@ -408,7 +493,14 @@ func (c credential) webHeaders(rawURL string, extra map[string]string, now time.
 	h.Set("Sec-Fetch-Mode", "cors")
 	h.Set("Sec-Fetch-Site", "same-origin")
 	h.Set("X-Flow-Trace", newFlowTrace())
-	if cookie := cookieHeaderFor(c.effectiveWebCookies(now), rawURL, now); cookie != "" {
+	// A concurrent response may have rotated the token since URL construction.
+	var cookies []cookieRecord
+	if u, err := url.Parse(rawURL); err == nil && u.RawQuery != "" {
+		cookies = replaceMSTokenCookies(c.Cookies, cookieRecord{Value: u.Query().Get("msToken")}, now)
+	} else {
+		cookies = c.effectiveWebCookies(now)
+	}
+	if cookie := cookieHeaderFor(cookies, rawURL, now); cookie != "" {
 		h.Set("Cookie", cookie)
 	}
 	for k, v := range extra {

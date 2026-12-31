@@ -922,6 +922,8 @@
         activityOpen = false,
         messageTimer,
         key = "",
+        loginWindow = null,
+        refreshAfterLogin = false,
         pending = false,
         epoch = 0;
       const expanded = new Set();
@@ -1105,6 +1107,10 @@
             signal(message ? `${message}。面板未更新，请重新同步。` : e.message || "连接失败", true);
         } finally {
           pending = false;
+          if (refreshAfterLogin && data) {
+            refreshAfterLogin = false;
+            queueMicrotask(() => run());
+          }
           source.removeAttribute("aria-busy");
           get("connect").disabled = get("sync").disabled = false;
         }
@@ -1128,6 +1134,22 @@
         get("view").hidden = true;
         location.reload();
       };
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("message", (event) => {
+          if (
+            loginWindow &&
+            event.source === loginWindow &&
+            event.origin === window.location.origin &&
+            event.data &&
+            event.data.type === "doubaowork-login-success" &&
+            data
+          ) {
+            loginWindow = null;
+            if (pending) refreshAfterLogin = true;
+            else run();
+          }
+        });
+      }
       function save(patch, source) {
         return run("settings", { settings: { ...data.settings, ...patch } }, source);
       }
@@ -1183,11 +1205,11 @@
         bar.replaceChildren();
         manage.replaceChildren();
         if (!ro) {
-          const login = node("a", "扫码登录");
-          login.prepend(icon("qr"));
-          login.href = "./login";
-          login.target = "_blank";
-          login.rel = "noopener noreferrer";
+          const login = btn("扫码登录", () => {
+            const url = key ? `./login#mkey=${encodeURIComponent(key)}` : "./login";
+            loginWindow = window.open(url, "_blank");
+            if (!loginWindow) signal("请允许打开登录窗口后重试。", true);
+          }, false, "", "qr");
           (multi ? bar : manage).append(login, importControl());
         }
         if (multi) {
