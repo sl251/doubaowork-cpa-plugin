@@ -239,7 +239,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	var reasoning strings.Builder
 	for _, ev := range events {
 		if ev.Err != nil {
-			observeError(plan.Credential.UID, ev.Err.Status)
+			observeChatFailure(plan.Credential.UID, ev.Err)
 			return pluginapi.ExecutorResponse{}, decisionError(ev.Err)
 		}
 		content.WriteString(ev.Content)
@@ -304,7 +304,7 @@ func closeStream(id, message string) {
 
 func closeStreamWithError(id, message string, err error) {
 	var detail *pluginabi.Error
-	_ = errors.As(executorCooldown(err), &detail)
+	_ = errors.As(executorFailClosed(err), &detail)
 	if detail == nil {
 		closeStream(id, message)
 		return
@@ -372,7 +372,7 @@ type streamPump struct {
 func (p *streamPump) deliver(events []doubaoEvent) bool {
 	for _, ev := range events {
 		if ev.Err != nil {
-			observeError(p.plan.Credential.UID, ev.Err.Status)
+			observeChatFailure(p.plan.Credential.UID, ev.Err)
 			p.output.closeErr(p.target, ev.Err.Message, decisionError(ev.Err))
 			return false
 		}
@@ -504,7 +504,7 @@ func executeStreamWithOutput(req pluginapi.ExecutorRequest, callbackID, streamID
 	for _, ev := range pending {
 		if ev.Err != nil {
 			input.close(response.StreamID)
-			observeError(plan.Credential.UID, ev.Err.Status)
+			observeChatFailure(plan.Credential.UID, ev.Err)
 			release()
 			return nil, decisionError(ev.Err)
 		}

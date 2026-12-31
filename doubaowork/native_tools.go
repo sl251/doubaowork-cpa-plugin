@@ -113,23 +113,27 @@ func postWorkToolJSON(sender httpSender, c credential, path string, body any, no
 	absorbWebSessionHeaders(c.UID, resp.Headers)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
-		observeError(c.UID, f.Status)
+		observeFailure(c.UID, f.Status, f.RetryAfter)
 		return nil, decisionError(f)
 	}
 	var env struct {
 		Code       *int   `json:"code"`
 		StatusCode *int   `json:"status_code"`
-		ErrorCode  int    `json:"error_code"`
+		ErrorCode  *int   `json:"error_code"`
 		Msg        string `json:"msg"`
 		Message    string `json:"message"`
 	}
 	if json.Unmarshal(resp.Body, &env) != nil {
 		return nil, pluginabi.NewError("upstream_invalid_response", "Doubao Work returned invalid JSON", http.StatusBadGateway)
 	}
-	if (env.Code != nil && *env.Code != 0) || (env.StatusCode != nil && *env.StatusCode != 0) || env.ErrorCode != 0 {
+	if (env.Code != nil && *env.Code != 0) || (env.StatusCode != nil && *env.StatusCode != 0) || (env.ErrorCode != nil && *env.ErrorCode != 0) {
 		f := classifyUpstream(http.StatusBadGateway, resp.Headers, resp.Body)
-		observeError(c.UID, f.Status)
+		observeFailure(c.UID, f.Status, f.RetryAfter)
 		return nil, decisionError(f)
+	}
+	if (path == toolLocalUploadPath || path == toolLocalCmdResultPath) &&
+		env.Code == nil && env.StatusCode == nil && env.ErrorCode == nil {
+		return nil, pluginabi.NewError("upstream_invalid_response", "Doubao Work tool feedback receipt has no explicit status", http.StatusBadGateway)
 	}
 	return resp.Body, nil
 }
@@ -540,8 +544,8 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 			}
 		}
 	} else {
-		// Fallback recovery when a role=tool turn arrives without an active paused session
-		// (e.g., after CPA restart, turn timeout, or switching models mid-conversation).
+		// Only explicit new user turns may carry historical tools. The executor
+		// rejects an unmatched final tool result before building a turn.
 		priorTranscript = formatPriorTranscript(nonSystem)
 		promptText = "Continue the task based on the latest tool result in the prior conversation history."
 	}
@@ -797,18 +801,21 @@ type liveToolSession struct {
 	pauseTimer    *time.Timer
 
 	// Both upstream pumps can outlive the downstream request that started them.
-	input        streamInput
-	open         func(pluginapi.HTTPRequest) (hostStreamResponse, error)
-	background   backgroundSender
-	sideStreamID string
-	compStreamID string
-	parser       *doubaoEvents
-	compEvents   chan doubaoEvent
-	compReading  bool
-	readStarted  chan struct{}
-	toolCalls    chan nativePendingCall
-	closed       chan struct{}
-	closeOnce    sync.Once
+	input           streamInput
+	open            func(pluginapi.HTTPRequest) (hostStreamResponse, error)
+	background      backgroundSender
+	sideStreamID    string
+	compStreamID    string
+	parser          *doubaoEvents
+	compEvents      chan doubaoEvent
+	compReading     bool
+	readStarted     chan struct{}
+	toolCalls       chan nativePendingCall
+	closed          chan struct{}
+	closeOnce       sync.Once
+	sideFailure     error // first side-channel fault, protected by mu
+	feedbackPending int   // registered before a feedback POST; protected by mu
+	feedbackSealed  bool  // terminal cleanup/cursor decision already made
 
 	expiring       bool
 	waitingForDSH  bool
@@ -877,6 +884,9 @@ func (s *liveToolSession) markExpired(now time.Time) bool {
 func (s *liveToolSession) setSideStream(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sideFailure != nil {
+		return false
+	}
 	select {
 	case <-s.closed:
 		return false
@@ -889,6 +899,9 @@ func (s *liveToolSession) setSideStream(id string) bool {
 func (s *liveToolSession) setCompStream(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.sideFailure != nil {
+		return false
+	}
 	select {
 	case <-s.closed:
 		return false
@@ -904,6 +917,12 @@ func (s *liveToolSession) close() {
 		sideID := s.sideStreamID
 		compID := s.compStreamID
 		activeCall := s.activeCallID
+		s.feedbackSealed = true
+		if s.feedbackPending > 0 {
+			// A completion/cancellation can overtake the feedback response.
+			// Never queue deletion with an unconfirmed side effect in flight.
+			s.autoDelete, s.owned = false, false
+		}
 		autoDelete := s.autoDelete
 		createdAt := s.createdAt
 		createdNew := s.createdNew
@@ -988,7 +1007,7 @@ func cleanupNativeConversation(sender httpSender, c credential, convID string) (
 	})
 	if err == nil {
 		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
-		observeError(c.UID, f.Status)
+		observeFailure(c.UID, f.Status, f.RetryAfter)
 	}
 	if err != nil || resp.StatusCode != http.StatusOK {
 		result = "request_failed"
@@ -1029,12 +1048,97 @@ func (s *liveToolSession) pushCompEvent(ev doubaoEvent) bool {
 	}
 }
 
+// Hold the session lock before admitting a feedback POST. Terminal cursor
+// detach/close seals the session against later submissions. Pending feedback
+// prevents cleanup authority from crossing either terminal path.
+func (s *liveToolSession) reserveFeedbackLocked() bool {
+	select {
+	case <-s.closed:
+		return false
+	default:
+	}
+	if s.expiring || s.feedbackSealed || s.parser.finished {
+		return false
+	}
+	s.feedbackPending++
+	return true
+}
+
+func (s *liveToolSession) sendFeedback(post func() error) {
+	s.mu.Lock()
+	reserved := s.reserveFeedbackLocked()
+	s.mu.Unlock()
+	if reserved {
+		s.finishFeedback(post())
+	}
+}
+
+func (s *liveToolSession) finishFeedback(err error) {
+	s.mu.Lock()
+	s.feedbackPending--
+	if err == nil {
+		s.mu.Unlock()
+		return
+	}
+	// Keep the decrement and revocation atomic: neither close nor cursor
+	// detach can see zero pending while ownership is still valid on failure.
+	s.autoDelete, s.owned = false, false
+	s.expiring = true
+	if s.sideFailure == nil {
+		s.sideFailure = err
+	}
+	s.mu.Unlock()
+	s.close()
+}
+
+// A broken tool side channel must terminate the active turn rather than
+// leave the completion consumer waiting or announce a successful tool pause.
+func (s *liveToolSession) failSide(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	select {
+	case <-s.closed:
+		s.mu.Unlock()
+		return
+	default:
+	}
+	if s.parser.finished || s.sideFailure != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.sideFailure = err
+	s.expiring = true
+	// Keep remote state for manual reconciliation after an ambiguous result.
+	s.autoDelete, s.owned = false, false
+	s.mu.Unlock()
+	s.close()
+}
+
+func (s *liveToolSession) sideError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sideFailure
+}
+
+func (s *liveToolSession) closedError() error {
+	if err := s.sideError(); err != nil {
+		return err
+	}
+	return truncated()
+}
+
 func (s *liveToolSession) start(build nativeBuildResult) error {
 	now := nowFunc()
+	// Register before starting either reader so failure/shutdown cannot
+	// remove the session and subsequently resurrect it in the live map.
+	nativeSessions.Lock()
+	nativeSessions.all[s] = struct{}{}
+	nativeSessions.Unlock()
 
 	// 1. When tools are enabled, launch the sandbox-scoped tool side-channel FIRST
 	//    so Doubao can bind command/tool delivery before /chat/completion runs.
-	var sideErrCh chan error
 	if build.useTools {
 		sideURL := webHost + toolLocalStreamPath + "?" + workToolQueryParams(s.cred, map[string]string{
 			"sand_box_id":    s.sandboxID,
@@ -1050,60 +1154,54 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 			Headers: workToolHeaders(s.cred, sideURL, "text/event-stream", now),
 			Body:    sideBody,
 		}
-		sideErrCh = make(chan error, 1)
+		sideReady := make(chan struct{})
 		go func() {
 			resp, err := s.open(sideReq)
 			if err == nil {
 				absorbWebSessionHeaders(s.uid, resp.Headers)
 			}
 			if err != nil || resp.StreamID == "" {
-				e := pluginabi.NewError("transport_error", "Doubao Work tool stream failed", http.StatusServiceUnavailable)
-				select {
-				case sideErrCh <- e:
-				default:
-					s.pushCompEvent(doubaoEvent{Err: &upstreamFailure{Code: "transport_error", Status: 503, Message: e.Message}})
+				if resp.StreamID != "" {
+					s.input.close(resp.StreamID)
 				}
+				s.failSide(pluginabi.NewError("transport_error", "Doubao Work tool stream failed", http.StatusServiceUnavailable))
+				close(sideReady)
 				return
 			}
 			ct := strings.ToLower(resp.Headers.Get("Content-Type"))
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 || !strings.Contains(ct, "text/event-stream") {
 				raw, _ := s.input.readWholeStream(resp.StreamID)
 				f := classifyUpstream(resp.StatusCode, resp.Headers, raw)
-				observeError(s.uid, f.Status)
-				select {
-				case sideErrCh <- decisionError(f):
-				default:
-					s.pushCompEvent(doubaoEvent{Err: f})
-				}
+				observeChatFailure(s.uid, f)
+				s.failSide(decisionError(f))
+				close(sideReady)
 				return
 			}
 			if !s.setSideStream(resp.StreamID) {
 				s.input.close(resp.StreamID)
-				select {
-				case sideErrCh <- nil:
-				default:
-				}
+				close(sideReady)
 				return
 			}
-			select {
-			case sideErrCh <- nil:
-			default:
-			}
+			close(sideReady)
 			s.pumpSideChannel(resp.StreamID)
 		}()
 
-		// Wait briefly for HTTP 200 headers on the side channel (live probe took ~136ms),
-		// without deadlocking if an edge delays flushing headers until /chat/completion runs.
+		// A side response may only flush after completion begins. Its error
+		// must still reach the session after the initial header wait expires.
 		timer := time.NewTimer(sideChannelHeaderWait)
 		select {
-		case err := <-sideErrCh:
-			timer.Stop()
-			if err != nil {
-				s.close()
-				return err
-			}
+		case <-sideReady:
 		case <-timer.C:
-			// Side channel open is still in flight; proceed to submit /chat/completion.
+		case <-s.closed:
+		}
+		timer.Stop()
+		if err := s.sideError(); err != nil {
+			return err
+		}
+		select {
+		case <-s.closed:
+			return s.closedError()
+		default:
 		}
 	}
 
@@ -1120,13 +1218,22 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 		absorbWebSessionHeaders(s.uid, resp.Headers)
 	}
 	if err != nil || resp.StreamID == "" {
+		if resp.StreamID != "" {
+			s.input.close(resp.StreamID)
+		}
 		s.close()
+		if sideErr := s.sideError(); sideErr != nil {
+			return sideErr
+		}
 		return pluginabi.NewError("transport_error", "Doubao Work completion stream failed", http.StatusServiceUnavailable)
 	}
 	ct := strings.ToLower(resp.Headers.Get("Content-Type"))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.Contains(ct, "application/json") {
 		raw, _ := s.input.readWholeStream(resp.StreamID)
 		s.close()
+		if sideErr := s.sideError(); sideErr != nil {
+			return sideErr
+		}
 		f := classifyUpstream(resp.StatusCode, resp.Headers, raw)
 		if s.prior.id != "" && staleConversation(f, raw) {
 			f = staleCursorFailure()
@@ -1136,13 +1243,12 @@ func (s *liveToolSession) start(build nativeBuildResult) error {
 	}
 	if !s.setCompStream(resp.StreamID) {
 		s.input.close(resp.StreamID)
-		return pluginabi.NewError("transport_error", "Doubao Work session closed", http.StatusServiceUnavailable)
+		return s.closedError()
 	}
-
-	nativeSessions.Lock()
-	nativeSessions.all[s] = struct{}{}
-	nativeSessions.Unlock()
-
+	if err := s.sideError(); err != nil {
+		s.close()
+		return err
+	}
 	go s.pumpCompletion(resp.StreamID)
 	return nil
 }
@@ -1310,11 +1416,13 @@ func (s *liveToolSession) pumpSideChannel(streamID string) {
 		}
 		chunk, err := s.input.read(streamID)
 		if err != nil {
+			s.failSide(pluginabi.NewError(pluginabi.ErrorCodeStreamTruncated, "Doubao Work tool stream read failed", 502))
 			return
 		}
 		s.touch()
 		if len(chunk.Payload) > 0 {
 			if len(buf)+len(chunk.Payload) > 4<<20 {
+				s.failSide(pluginabi.NewError(pluginabi.ErrorCodeStreamTruncated, "oversized Doubao Work tool stream frame", 502))
 				return
 			}
 			buf = append(buf, chunk.Payload...)
@@ -1326,18 +1434,30 @@ func (s *liveToolSession) pumpSideChannel(streamID string) {
 				raw := buf[:start]
 				buf = buf[end:]
 				s.handleSideFrame(raw)
+				if s.sideError() != nil {
+					return
+				}
 			}
 		}
 		if chunk.Done {
 			if len(bytes.TrimSpace(buf)) > 0 {
 				s.handleSideFrame(buf)
 			}
+			s.failSide(pluginabi.NewError(pluginabi.ErrorCodeStreamTruncated, "Doubao Work tool stream ended before completion", 502))
 			return
 		}
 	}
 }
 
 func (s *liveToolSession) handleSideFrame(raw []byte) {
+	select {
+	case <-s.closed:
+		return
+	default:
+	}
+	if s.sideError() != nil {
+		return
+	}
 	_, dataStr := splitWorkFrame(raw)
 	if strings.TrimSpace(dataStr) == "" {
 		return
@@ -1371,14 +1491,20 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	}
 	if frame.EventType == 2 || frame.Type == "COMMAND" {
 		if frame.Command != nil && frame.Command.NeedAck && frame.Command.ID != "" {
-			_, _ = postWorkToolJSON(s.background, s.cred, toolLocalCmdResultPath, map[string]any{
-				"device_id": s.cred.DeviceID,
-				"command_result": map[string]any{
-					"id":      frame.Command.ID,
-					"code":    1,
-					"message": "Local sandbox workspace commands are disabled in CPA proxy.",
-				},
-			}, nowFunc())
+			s.sendFeedback(func() error {
+				if err := guardSession(s.cred); err != nil {
+					return err
+				}
+				_, err := postWorkToolJSON(s.background, s.cred, toolLocalCmdResultPath, map[string]any{
+					"device_id": s.cred.DeviceID,
+					"command_result": map[string]any{
+						"id":      frame.Command.ID,
+						"code":    1,
+						"message": "Local sandbox workspace commands are disabled in CPA proxy.",
+					},
+				}, nowFunc())
+				return err
+			})
 		}
 		return
 	}
@@ -1415,7 +1541,9 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 		}
 		names := s.declaredToolNames()
 		msg := fmt.Sprintf("Built-in local tool %q is unavailable in this proxy runtime. Call only declared client tools: %s.", tc.Name, strings.Join(names, ", "))
-		_ = uploadNativeBuiltinRejection(s.background, s.cred, s.sandboxID, tc.ID, tc.Name, rawInputStr, msg)
+		s.sendFeedback(func() error {
+			return uploadNativeBuiltinRejection(s.background, s.cred, s.sandboxID, tc.ID, tc.Name, rawInputStr, msg)
+		})
 		return
 	}
 
@@ -1468,13 +1596,17 @@ func (s *liveToolSession) handleSideFrame(raw []byte) {
 	if s.waitingForDSH {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		_ = uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true)
+		s.sendFeedback(func() error {
+			return uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "A previous client tool call is still executing. Wait for its result before invoking another tool.", true)
+		})
 		return
 	}
 	if s.callCount >= maxNativeCallsPerTurn {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
-		_ = uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true)
+		s.sendFeedback(func() error {
+			return uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, tc.ID, rawInputStr, "Maximum client tool calls per turn exceeded.", true)
+		})
 		return
 	}
 	if len(nativeSessions.byCallID) >= maxNativePausedCalls {
@@ -1513,7 +1645,9 @@ func (s *liveToolSession) autoCorrectConnectorCall(nativeID, rawInput, errText s
 		s.pushCompEvent(doubaoEvent{Err: &upstreamFailure{Code: "invalid_tool_call", Status: 502, Message: "Doubao Work repeatedly produced invalid tool calls"}})
 		return
 	}
-	_ = uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, nativeID, rawInput, errText, true)
+	s.sendFeedback(func() error {
+		return uploadNativeConnectorResult(s.background, s.cred, s.sandboxID, nativeID, rawInput, errText, true)
+	})
 }
 
 func (s *liveToolSession) declaredToolNames() []string {
@@ -1563,6 +1697,9 @@ func (s *liveToolSession) consumeUntilPauseOrEnd(onEvent func(doubaoEvent) error
 	// blocked. EOF cannot be required: upstream awaits our tool result.
 	var call *chatToolCall
 	for {
+		if err := s.sideError(); err != nil {
+			return nil, err
+		}
 		var idle <-chan time.Time
 		if call != nil {
 			s.mu.Lock()
@@ -1575,11 +1712,14 @@ func (s *liveToolSession) consumeUntilPauseOrEnd(onEvent func(doubaoEvent) error
 		case ev := <-s.compEvents:
 			timer.Reset(s.timeout)
 			if ev.Err != nil {
-				observeError(s.uid, ev.Err.Status)
+				observeChatFailure(s.uid, ev.Err)
 				s.close()
 				return nil, decisionError(ev.Err)
 			}
 			if ev.Done {
+				if err := s.sideError(); err != nil {
+					return nil, err
+				}
 				s.mu.Lock()
 				callsSoFar := s.callCount
 				s.mu.Unlock()
@@ -1607,14 +1747,17 @@ func (s *liveToolSession) consumeUntilPauseOrEnd(onEvent func(doubaoEvent) error
 				continue
 			}
 			if !s.armPauseTimer() {
-				return nil, truncated()
+				return nil, s.closedError()
+			}
+			if err := s.sideError(); err != nil {
+				return nil, err
 			}
 			return call, nil
 		case <-timer.C:
 			s.close()
 			return nil, pluginabi.NewError("upstream_timeout", "Doubao Work turn timed out", http.StatusGatewayTimeout)
 		case <-s.closed:
-			return nil, truncated()
+			return nil, s.closedError()
 		}
 	}
 }
@@ -1712,7 +1855,7 @@ func uploadNativeConnectorResult(sender httpSender, c credential, sandboxID, nat
 			"raw_result": string(mcpResp),
 		},
 	}
-	return uploadWithTransientRetry(sender, c, body)
+	return submitToolResult(sender, c, body)
 }
 
 func uploadNativeBuiltinRejection(sender httpSender, c credential, sandboxID, nativeCallID, toolName, rawInput, errMsg string) error {
@@ -1729,20 +1872,25 @@ func uploadNativeBuiltinRejection(sender httpSender, c credential, sandboxID, na
 			"error_msg":  errMsg,
 		},
 	}
-	return uploadWithTransientRetry(sender, c, body)
+	return submitToolResult(sender, c, body)
 }
 
-func uploadWithTransientRetry(sender httpSender, c credential, body map[string]any) error {
+// Tool output/rejection is a potentially side-effecting submission. Neither a
+// transport error nor a malformed receipt proves it was not accepted upstream.
+func submitToolResult(sender httpSender, c credential, body map[string]any) error {
+	if err := guardSession(c); err != nil {
+		return err
+	}
 	_, err := postWorkToolJSON(sender, c, toolLocalUploadPath, body, nowFunc())
 	if err == nil {
 		return nil
 	}
-	st := statusOf(err)
-	if st == http.StatusUnauthorized || st == http.StatusForbidden || st == http.StatusTooManyRequests || st == http.StatusBadRequest {
+	switch statusOf(err) {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadRequest:
 		return err
+	default:
+		return pluginabi.NewError("tool_result_unconfirmed", "Doubao Work tool result submission is unconfirmed; stop this turn and inspect the result manually", http.StatusConflict)
 	}
-	_, err = postWorkToolJSON(sender, c, toolLocalUploadPath, body, nowFunc())
-	return err
 }
 
 func resumeNativeSession(sender httpSender, c credential, callID, resultText string, isError bool, chat parsedChatRequest, modelKey string) (*liveToolSession, error) {
@@ -1762,7 +1910,7 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 		return nil, errNativeSessionNotFound
 	}
 	s.mu.Lock()
-	if s.expiring || !s.waitingForDSH || s.activeCallID != callID {
+	if !s.waitingForDSH || s.activeCallID != callID || !s.reserveFeedbackLocked() {
 		s.mu.Unlock()
 		nativeSessions.Unlock()
 		return nil, errNativeSessionNotFound
@@ -1800,8 +1948,9 @@ func resumeNativeSession(sender httpSender, c credential, callID, resultText str
 	nativeSessions.retiredCalls[callID] = now.Add(nativeRetiredCallTTL)
 	nativeSessions.Unlock()
 
-	if err := uploadNativeConnectorResult(sender, c, sandboxID, nativeID, nativeInput, resultText, isError); err != nil {
-		s.close()
+	err := uploadNativeConnectorResult(sender, c, sandboxID, nativeID, nativeInput, resultText, isError)
+	s.finishFeedback(err)
+	if err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -1881,11 +2030,10 @@ func (p *nativePlan) openOrResumeSession(sender httpSender) (*liveToolSession, [
 			sysDigest = fingerprint([]any{p.Chat.NativeScope, systemMsgs})
 			return s, nonSystem, sysDigest, nil
 		}
-		if !errors.Is(err, errNativeSessionNotFound) {
-			return nil, nil, sysDigest, err
+		if errors.Is(err, errNativeSessionNotFound) {
+			err = pluginabi.NewError("native_session_unavailable", "Doubao Work tool result has no matching active turn; stop and inspect the previous tool execution before starting a new turn", http.StatusConflict)
 		}
-		// Session expired or originated from another model/process: gracefully fall through
-		// to start a fresh native Doubao Work turn carrying the prior history in agents_md.
+		return nil, nil, sysDigest, err
 	}
 
 	connectorID := ""
@@ -1981,6 +2129,11 @@ func (s *liveToolSession) detachCursor() (nativeCursorEntry, bool) {
 	case <-s.closed:
 		return nativeCursorEntry{}, false
 	default:
+	}
+	s.feedbackSealed = true
+	if s.feedbackPending > 0 || s.sideFailure != nil {
+		s.autoDelete, s.owned = false, false
+		return nativeCursorEntry{}, false
 	}
 	cursor := s.parser.cursor
 	if !s.parser.finished || !s.parser.acknowledged || s.parser.keepConversation || positiveID(cursor.id) == 0 || positiveID(cursor.section) == 0 || cursor.index <= s.prior.index {

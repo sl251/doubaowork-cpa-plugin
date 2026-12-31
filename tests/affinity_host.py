@@ -21,6 +21,7 @@ USERS = {"alpha", "beta", "gamma"}
 
 class Lab(host["Lab"]):
     affinity = True
+    positive_retries = False
 
     def restart(self):
         _, conf, env, _ = self.launch
@@ -32,6 +33,9 @@ class Lab(host["Lab"]):
         assert cfg["routing"]["session-affinity-rebind-on"] == "never"
         assert not cfg["routing"]["session-affinity-subagents"]
         cfg["routing"]["session-affinity"] = self.affinity
+        if self.positive_retries:
+            cfg["routing"]["retry"].update({"request-retry": 2, "max-retry-credentials": 3, "max-retry-interval": 1})
+            cfg["requests"]["streaming"]["bootstrap-retries"] = 2
         conf.write_text(json.dumps(cfg))
         env.update(GOMEMLIMIT="120MiB", GOMAXPROCS="2")
         return super().restart()
@@ -78,12 +82,25 @@ class Work(native["NativeWorkStub"]):
         assert opt["need_create_conversation"] == (not meta["conversation_id"])
         assert ("conversation_init_option" in opt) == opt["need_create_conversation"]
         assert ("local_conversation_id" in meta) == opt["need_create_conversation"]
+        terminal_status = {"verify manually": 403, "sign-in expired": 401,
+                           "unknown server result": 502}.get(text)
+        if terminal_status:
+            h.send_response(terminal_status)
+            h.send_header("Content-Type", "application/json")
+            h.end_headers()
+            h.wfile.write(b'{}')
+            return
         if text == "rate limit":
             h.send_response(429)
             h.send_header("Content-Type", "application/json")
             h.send_header("Retry-After", "30")
             h.end_headers()
             h.wfile.write(b"{}")
+            return
+        if text == "premature eof":
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
             return
         if text == "hold slot":
             self.blocked.set()
@@ -317,12 +334,16 @@ def run(exe, library, root):
             try:
                 history = [user("lookup orphan")]
                 call = ask(lab, "drift", history, tools=True)
-                old = work.requests[-1][0]
-                reply = ask(lab, "drift", history + [call, result(call, "offline-result")], tools=True)
-                new, _, meta, md, *_ = work.requests[-1]
-                assert old != new and not meta["conversation_id"] and "offline-result" in md
-                assert reply["content"] == "recovered" and len(work.uploads) == 4
-                print("PASS affinity off, cross-account tool recovery", old, "->", new, flush=True)
+                before = len(work.requests)
+                orphan_conv = work.requests[-1][1]
+                # Simulate a tool result whose original live turn cannot be found,
+                # independently of the host's next account selection.
+                call["tool_calls"][0]["id"] = "call-unmatched-fixture"
+                code, raw = lab.call(host["CHAT"], dict(model=host["MODEL"],
+                    messages=history+[call,result(call,"offline-result")], tools=TOOLS, store=False), session="drift")
+                assert code == 409, (code, raw[:200])
+                assert len(work.requests) == before and len(work.uploads) == 4
+                print("PASS affinity off, unmatched tool result rejected, no upstream replay", flush=True)
             finally:
                 work.orphan.set()
             ledger = root / "sticky/state/pending_cleanup.json"
@@ -332,7 +353,7 @@ def run(exe, library, root):
                 if pending:
                     break
                 time.sleep(.05)
-            assert [j["conversation_id"] for j in pending] == [work.requests[-2][1]], pending
+            assert [j["conversation_id"] for j in pending] == [orphan_conv], pending
             assert work.deleted_convs == [victim[1]], work.deleted_convs
         assert not work.errors and not stub.unknown and not stub.checkins and not stub.ark_posts
         print("PASS loopback only, no real credentials")

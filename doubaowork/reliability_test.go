@@ -145,8 +145,8 @@ func TestChatRateLimitScope(t *testing.T) {
 	f := classifyUpstream(429, http.Header{"Retry-After": {"90"}}, nil)
 	observeChatFailure(c.UID, f)
 	e := decisionError(f).(*pluginabi.Error)
-	if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.CredentialScoped || e.RetryAfterSeconds != 90 || guardQuota(c) != nil {
-		t.Fatal("bare model 429 blocked the account")
+	if e.Code != pluginabi.ErrorCodeTransientRateLimit || e.CredentialScoped || e.RetryAfterSeconds != 90 || statusOf(guardQuota(c)) != 429 || observation(c.UID).Paused {
+		t.Fatal("model 429 must stop the account temporarily without claiming quota exhaustion")
 	}
 	f = classifyUpstream(200, nil, []byte(`{"code":710012004}`))
 	observeChatFailure(c.UID, f)

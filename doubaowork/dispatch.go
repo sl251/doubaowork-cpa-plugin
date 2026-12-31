@@ -90,7 +90,7 @@ func registration() any {
 				{Name: "cleanup_batch_size", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().CleanupBatchSize, Description: "Maximum deletions per account per scan (1-20)."},
 				{Name: "cleanup_interval_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().CleanupIntervalSec, Description: "Seconds between cleanup scans (60-3600)."},
 				{Name: "native_cursor_max_per_account", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().NativeCursorMaxPerAccount, Description: "Maximum native cursors per account (1-512)."},
-				{Name: "verification_cooldown_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().VerificationCooldownSec, Description: "Seconds before read-only verification check (60-3600)."},
+				{Name: "verification_cooldown_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaults().VerificationCooldownSec, Description: "Legacy compatibility option (60-3600); verification now requires explicit action, never a timed probe."},
 				{Name: "queue_timeout_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultQueueTimeout, Description: "Maximum seconds to wait for an account chat slot (1-300)."},
 				{Name: "bridge_connector_name", Type: pluginapi.ConfigFieldTypeString, Default: defaultBridgeName, Description: "Personal placeholder connector name used to route native tool calls (auto-discovered or created once)."},
 				{Name: "bridge_connector_id", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Optional explicit personal connector ID; leave empty to auto-discover by bridge_connector_name."},
@@ -302,14 +302,14 @@ func handleMethod(method string, raw []byte) (any, error) {
 			return nil, err
 		}
 		v, err := execute(r.ExecutorRequest, cpaSender{callbackID: r.CallbackID})
-		return v, executorCooldown(err)
+		return v, executorFailClosed(err)
 	case "executor.execute_stream":
 		var r rpcExecution
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
 		}
 		v, err := executeStream(r.ExecutorRequest, r.CallbackID, r.StreamID, cpaSender{callbackID: r.CallbackID})
-		return v, executorCooldown(err)
+		return v, executorFailClosed(err)
 	case "executor.count_tokens":
 		return countTokens()
 	case "executor.http_request":

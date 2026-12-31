@@ -855,7 +855,7 @@ func TestNativeAutoDeleteLifecycleAndSafety(t *testing.T) {
 	env.assertAllStreamsClosed()
 }
 
-func TestNativeFetchStreamHandoffAndFallbackRecovery(t *testing.T) {
+func TestNativeFetchStreamHandoffAfterExplicitNewTurn(t *testing.T) {
 	env := newMockNativeEnv(t)
 	c := testCredential()
 	credJSON, _ := json.Marshal(c)
@@ -873,7 +873,7 @@ func TestNativeFetchStreamHandoffAndFallbackRecovery(t *testing.T) {
 			pipe.send("data: {\"event_type\":3,\"heartbeat\":{}}\n\n")
 			return 200, http.Header{"Content-Type": {"text/event-stream"}}
 		case strings.Contains(req.URL, chatCompletionPath):
-			// Verify foreign/expired tool history was placed cleanly into agents_md!
+			// A new user turn may carry completed tool history.
 			if !strings.Contains(string(req.Body), "FOREIGN_RESULT_777") {
 				t.Errorf("fallback turn missing prior tool result in agents_md")
 			}
@@ -904,9 +904,21 @@ func TestNativeFetchStreamHandoffAndFallbackRecovery(t *testing.T) {
 		{"role":"assistant","content":null,"tool_calls":[{"id":"foreign_call_9","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
 		{"role":"tool","tool_call_id":"foreign_call_9","content":"FOREIGN_RESULT_777"}
 	]}`)
-	resp, err := execute(pluginapi.ExecutorRequest{StorageJSON: credJSON, Model: "doubao-auto", Payload: payload}, env.sender())
+	req := pluginapi.ExecutorRequest{StorageJSON: credJSON, Model: "doubao-auto", Payload: payload}
+	if _, err := execute(req, env.sender()); statusOf(err) != 409 || len(env.compReqs) != 0 || len(env.uploads) != 0 {
+		t.Fatalf("unknown tool result was replayed: %v", err)
+	}
+	// After manual reconciliation the client may explicitly start a new user
+	// turn; ordinary historical tool results are still valid context.
+	var body map[string]any
+	if err := json.Unmarshal(payload, &body); err != nil {
+		t.Fatal(err)
+	}
+	body["messages"] = append(body["messages"].([]any), map[string]any{"role": "user", "content": "Continue after checking the result"})
+	req.Payload, _ = json.Marshal(body)
+	resp, err := execute(req, env.sender())
 	if err != nil || !strings.Contains(string(resp.Payload), `"content":"Async handoff OK"`) {
-		t.Fatalf("fallback + FETCH_STREAM failed: err=%v payload=%s", err, string(resp.Payload))
+		t.Fatalf("explicit user turn + FETCH_STREAM failed: err=%v payload=%s", err, string(resp.Payload))
 	}
 	time.Sleep(20 * time.Millisecond)
 	env.assertAllStreamsClosed()
