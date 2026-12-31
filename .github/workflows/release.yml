@@ -118,9 +118,9 @@ jobs:
         with:
           fail_on_unmatched_files: true
           files: |
-            release-dist/*.zip
-            release-dist/*.zip.sha256
-            release-dist/catalog.json
+            release-dist/*/*.zip
+            release-dist/*/*.zip.sha256
+            release-dist/*/catalog.json
           generate_release_notes: true
           body: |
             **安装提示**
